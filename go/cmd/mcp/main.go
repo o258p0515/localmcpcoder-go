@@ -79,32 +79,38 @@ func main() {
 		var syncPort int
 		var workspaceSyncStatus string
 		if cfg.SyncWorkspace != "" && cfg.SyncWorkspace != syncserver.ModeOff {
-			detectedIP := tsInfo.TailscaleIP
-			var ipErr error
-			if detectedIP == "" {
-				detectedIP, ipErr = syncserver.DetectTailscaleIPv4(ctx)
-			}
-			if detectedIP != "" {
-				tsIP = detectedIP
-				if cfg.PredecessorID != "" {
-					pullRes := syncserver.PullFromPredecessor(ctx, cfg.HubURLs, cfg.Token, cfg.PredecessorID, cfg.Root, cfg.SyncWorkspace)
-					workspaceSyncStatus = pullRes.Status
-					if pullRes.Err != nil {
-						log.Printf("Handover workspace sync from %s (%s): status=%s err=%v", cfg.PredecessorID, cfg.SyncWorkspace, pullRes.Status, pullRes.Err)
-					} else {
-						log.Printf("Handover workspace sync from %s (%s): status=%s files=%d bytes=%d", cfg.PredecessorID, cfg.SyncWorkspace, pullRes.Status, pullRes.FilesCount, pullRes.BytesRead)
-					}
-				}
-				if ss, ssErr := syncserver.Start(tsIP, cfg.Root, cfg.Token, resolvedRunnerID); ssErr == nil {
-					syncSrv = ss
-					syncPort = ss.Port()
-					log.Printf("Handover workspace sync server listening on %s:%d (mode=%s runner_id=%s)", tsIP, syncPort, cfg.SyncWorkspace, resolvedRunnerID)
-				} else {
-					log.Printf("Handover workspace sync server failed to start on %s: %v", tsIP, ssErr)
-				}
+			if tsInfo.PublicURL != "" && !tsInfo.KernelTUN {
+				workspaceSyncStatus = "skipped_userspace_tun"
+				log.Printf("Handover workspace sync requested (%s) but Tailscale is running in userspace-networking mode; skipping P2P sync", cfg.SyncWorkspace)
 			} else {
-				workspaceSyncStatus = "skipped_no_tailscale"
-				log.Printf("Handover workspace sync requested (%s) but Tailscale IPv4 unavailable: %v", cfg.SyncWorkspace, ipErr)
+				detectedIP := tsInfo.TailscaleIP
+				var ipErr error
+				if detectedIP == "" {
+					detectedIP, ipErr = syncserver.DetectTailscaleIPv4(ctx)
+				}
+				if detectedIP != "" {
+					tsIP = detectedIP
+					if cfg.PredecessorID != "" {
+						sanitizedPred := hubclient.ResolveRunnerID(cfg.PredecessorID)
+						pullRes := syncserver.PullFromPredecessor(ctx, cfg.HubURLs, cfg.Token, sanitizedPred, cfg.Root, cfg.SyncWorkspace)
+						workspaceSyncStatus = pullRes.Status
+						if pullRes.Err != nil {
+							log.Printf("Handover workspace sync from %s (%s): status=%s err=%v", sanitizedPred, cfg.SyncWorkspace, pullRes.Status, pullRes.Err)
+						} else {
+							log.Printf("Handover workspace sync from %s (%s): status=%s files=%d bytes=%d", sanitizedPred, cfg.SyncWorkspace, pullRes.Status, pullRes.FilesCount, pullRes.BytesRead)
+						}
+					}
+					if ss, ssErr := syncserver.Start(tsIP, cfg.Root, cfg.Token, resolvedRunnerID); ssErr == nil {
+						syncSrv = ss
+						syncPort = ss.Port()
+						log.Printf("Handover workspace sync server listening on %s:%d (mode=%s runner_id=%s)", tsIP, syncPort, cfg.SyncWorkspace, resolvedRunnerID)
+					} else {
+						log.Printf("Handover workspace sync server failed to start on %s: %v", tsIP, ssErr)
+					}
+				} else {
+					workspaceSyncStatus = "skipped_no_tailscale"
+					log.Printf("Handover workspace sync requested (%s) but Tailscale IPv4 unavailable: %v", cfg.SyncWorkspace, ipErr)
+				}
 			}
 		}
 		hub, e := hubclient.New(hubclient.Config{
@@ -141,7 +147,7 @@ func main() {
 		log.Printf("localmcpcoder-go %s Hub runner %s (gen=%d) started; hubs=%s; local handler=%s (no cloudflared)", version, hub.RunnerID(), cfg.Generation, cfg.HubURLs, addr)
 		select {
 		case <-ctx.Done():
-			shutdown, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			shutdown, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			if e := hub.Shutdown(shutdown); e != nil {
 				log.Printf("Hub graceful drain: %v", e)
 			}
@@ -150,7 +156,7 @@ func main() {
 			if e != nil && e != http.ErrServerClosed {
 				log.Printf("HTTP server stopped: %v", e)
 			}
-			shutdown, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			shutdown, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			_ = hub.Shutdown(shutdown)
 			cancel()
 		case e := <-hubDone:
@@ -164,7 +170,7 @@ func main() {
 		case <-time.After(2 * time.Second):
 		}
 		if syncSrv != nil {
-			syncCloseCtx, syncCloseCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			syncCloseCtx, syncCloseCancel := context.WithTimeout(context.Background(), 15*time.Second)
 			_ = syncSrv.Close(syncCloseCtx)
 			syncCloseCancel()
 		}
@@ -173,7 +179,7 @@ func main() {
 				log.Printf("stop Tailscale: %v", te)
 			}
 		}
-		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(shutdown)
 		return

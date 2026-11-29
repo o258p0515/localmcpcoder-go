@@ -173,6 +173,10 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if !strings.HasPrefix(auth, "Bearer ") {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
 	bearer := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
 	if s.token == "" || subtle.ConstantTimeCompare([]byte(bearer), []byte(s.token)) != 1 {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -224,8 +228,13 @@ func writeWorkspaceTarGz(ctx context.Context, dst io.Writer, root, mode string, 
 		var linkTarget string
 		if info.Mode()&os.ModeSymlink != 0 {
 			target, err := os.Readlink(path)
-			if err != nil {
-				return nil
+			if err != nil || filepath.IsAbs(target) {
+				return nil // skip unreadable or absolute symlinks
+			}
+			resolved := filepath.Clean(filepath.Join(filepath.Dir(path), target))
+			relTarget, relErr := filepath.Rel(root, resolved)
+			if relErr != nil || relTarget == ".." || strings.HasPrefix(relTarget, ".."+string(filepath.Separator)) {
+				return nil // skip symlinks escaping workspace root
 			}
 			linkTarget = target
 		}

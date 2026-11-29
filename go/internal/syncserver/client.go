@@ -104,7 +104,10 @@ func PullFromPredecessor(ctx context.Context, hubURLs, mcpToken, predecessorID, 
 		if fetchErr == nil {
 			src = s
 			fetched = true
-			break
+			if s.OK || s.Reason != "not_found" {
+				break
+			}
+			continue
 		}
 		lastErr = fetchErr
 	}
@@ -119,16 +122,32 @@ func PullFromPredecessor(ctx context.Context, hubURLs, mcpToken, predecessorID, 
 		return PullResult{Status: "skipped_" + reason}
 	}
 
+	parsedIP := net.ParseIP(strings.TrimSpace(src.TailscaleIP))
+	if parsedIP == nil || parsedIP.To4() == nil || !isTailscaleIPv4(parsedIP.To4()) {
+		return PullResult{Status: "failed:invalid_tailscale_ip", Err: fmt.Errorf("non-Tailscale sync IP rejected: %q", src.TailscaleIP)}
+	}
 	endpoint := fmt.Sprintf("http://%s/handover/workspace.tar.gz?mode=%s",
-		net.JoinHostPort(src.TailscaleIP, fmt.Sprintf("%d", src.SyncPort)),
+		net.JoinHostPort(parsedIP.To4().String(), fmt.Sprintf("%d", src.SyncPort)),
 		url.QueryEscape(normMode),
 	)
 	token := DeriveToken(mcpToken, predecessorID)
-	files, bytesRead, err := PullArchive(syncCtx, endpoint, token, destRoot, DefaultMaxBytes)
-	if err != nil {
-		return PullResult{Status: "failed:transfer", Err: err}
+	var files int
+	var bytesRead int64
+	var pullErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		files, bytesRead, pullErr = PullArchive(syncCtx, endpoint, token, destRoot, DefaultMaxBytes)
+		if pullErr == nil {
+			return PullResult{Status: "ok", FilesCount: files, BytesRead: bytesRead}
+		}
+		if attempt < 2 {
+			select {
+			case <-syncCtx.Done():
+				return PullResult{Status: "failed:transfer", Err: pullErr}
+			case <-time.After(2 * time.Second):
+			}
+		}
 	}
-	return PullResult{Status: "ok", FilesCount: files, BytesRead: bytesRead}
+	return PullResult{Status: "failed:transfer", Err: pullErr}
 }
 
 func PullArchive(ctx context.Context, endpoint, bearerToken, destRoot string, maxBytes int64) (int, int64, error) {
@@ -177,13 +196,22 @@ func extractTarGz(r io.Reader, destRoot string, maxBytes int64) (int, int64, err
 			return filesCount, totalBytes, err
 		}
 		cleanName := filepath.Clean(filepath.FromSlash(hdr.Name))
-		if cleanName == "." || cleanName == string(filepath.Separator) || filepath.IsAbs(cleanName) || strings.HasPrefix(cleanName, "..") {
+		if cleanName == "." || cleanName == ".." || cleanName == string(filepath.Separator) || filepath.IsAbs(cleanName) || strings.HasPrefix(cleanName, ".."+string(filepath.Separator)) {
 			return filesCount, totalBytes, fmt.Errorf("unsafe archive path %q", hdr.Name)
 		}
 		targetPath := filepath.Join(absRoot, cleanName)
 		rel, err := filepath.Rel(absRoot, targetPath)
-		if err != nil || strings.HasPrefix(rel, "..") {
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return filesCount, totalBytes, fmt.Errorf("archive path escapes root: %q", hdr.Name)
+		}
+		// Ensure no intermediate symlink in the target parent escapes absRoot (blocks chained symlink attacks)
+		parentDir := filepath.Dir(targetPath)
+		if evalRoot, errRoot := filepath.EvalSymlinks(absRoot); errRoot == nil {
+			if evalParent, errParent := filepath.EvalSymlinks(parentDir); errParent == nil {
+				if relEval, errRel := filepath.Rel(evalRoot, evalParent); errRel != nil || relEval == ".." || strings.HasPrefix(relEval, ".."+string(filepath.Separator)) {
+					return filesCount, totalBytes, fmt.Errorf("parent symlink escapes root: %q", hdr.Name)
+				}
+			}
 		}
 
 		switch hdr.Typeflag {
@@ -228,7 +256,7 @@ func extractTarGz(r io.Reader, destRoot string, maxBytes int64) (int, int64, err
 			}
 			resolved := filepath.Clean(filepath.Join(filepath.Dir(targetPath), linkDest))
 			relLink, err := filepath.Rel(absRoot, resolved)
-			if err != nil || strings.HasPrefix(relLink, "..") {
+			if err != nil || relLink == ".." || strings.HasPrefix(relLink, ".."+string(filepath.Separator)) {
 				return filesCount, totalBytes, fmt.Errorf("symlink escapes root: %q -> %q", hdr.Name, linkDest)
 			}
 			if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {

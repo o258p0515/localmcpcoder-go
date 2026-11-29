@@ -6,6 +6,7 @@ import (
 	"io"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,18 +24,320 @@ func(none)Name()string{return "none"}
 func(none)Start(_ context.Context,_ Config,addr string)(string,func()error,error){return "http://"+addr,func()error{return nil},nil}
 type Tailscale struct{}
 func(Tailscale)Name()string{return "tailscale"}
-func(Tailscale)Start(ctx context.Context,c Config,addr string)(public string,stop func()error,retErr error){
- if strings.TrimSpace(os.Getenv("TS_TRUST_CREDS"))!="" { tags:=configuredTSTags(c.TSTag); if e:=ensureTailscalePolicyTags(ctx,tags);e!=nil{return "",nil,fmt.Errorf("prepare Tailscale policy tags: %w",e)} }
- bin,e:=resolveTailscaleBinary("tailscale","TAILSCALE_BIN");if e!=nil{return "",nil,e};if c.TSHostname==""{host,_:=os.Hostname();if host==""{host="localmcpcoder"};c.TSHostname="mcp-"+host};if c.TSMode==""{c.TSMode="funnel"};if c.TSMode!="funnel"&&c.TSMode!="serve"&&c.TSMode!="up"{return "",nil,fmt.Errorf("--ts-mode must be funnel, serve, or up")};port:=c.Port;if port==0{port=8787};socket:="";var daemon *exec.Cmd;tempDir:="";startedDaemon:=false
- cleanup:=func(){if daemon!=nil&&daemon.Process!=nil{_=daemon.Process.Kill();_=daemon.Wait()};if tempDir!=""{_=os.RemoveAll(tempDir)}};defer func(){if retErr!=nil{cleanup()}}()
- command:=func(args ...string)*exec.Cmd{if socket!=""{args=append([]string{"--socket="+socket},args...)};c:=exec.CommandContext(ctx,bin,args...);c.Env=scrub(os.Environ());return c}
- stopCommand:=func(args ...string)*exec.Cmd{if socket!=""{args=append([]string{"--socket="+socket},args...)};c:=exec.Command(bin,args...);c.Env=scrub(os.Environ());return c}
- if _,e=command("status").Output();e!=nil{if runtime.GOOS=="windows"{_=exec.CommandContext(ctx,"sc","start","Tailscale").Run();ready:=false;lastStatusError:="not attempted";deadline:=time.NewTimer(30*time.Second);tick:=time.NewTicker(500*time.Millisecond);for !ready{select{case <-ctx.Done():tick.Stop();deadline.Stop();return "",nil,ctx.Err();case <-deadline.C:tick.Stop();return "",nil,fmt.Errorf("Tailscale service did not become ready within 30 seconds; last status error: %s",lastStatusError);case <-tick.C:var statusOutput []byte;statusOutput,er:=command("status").CombinedOutput();if er==nil||strings.Contains(strings.ToLower(string(statusOutput)),"logged out"){ready=true}else{lastStatusError=strings.TrimSpace(string(statusOutput));if lastStatusError==""{lastStatusError=er.Error()}}}};tick.Stop();deadline.Stop()}else if runtime.GOOS!="linux"{return "",nil,fmt.Errorf("Tailscale daemon is not running; on non-Linux systems install and start Tailscale first: %w",e)}else{if os.Getenv("TS_AUTHKEY")=="" && os.Getenv("TS_TRUST_CREDS")==""{return "",nil,fmt.Errorf("Tailscale daemon is not running; set TS_AUTHKEY or TS_TRUST_CREDS")};daemonBin,er:=resolveTailscaleBinary("tailscaled","TAILSCALED_BIN");if er!=nil{return "",nil,er};tempDir,er=os.MkdirTemp("","localmcpcoder-tailscale-");if er!=nil{return "",nil,er};socket=filepath.Join(tempDir,"tailscaled.sock");daemon=exec.CommandContext(ctx,daemonBin,"--tun=userspace-networking","--state=mem:","--socket="+socket);daemon.Stdout=os.Stderr;daemon.Stderr=os.Stderr;daemon.Env=scrub(os.Environ());if er=daemon.Start();er!=nil{return "",nil,fmt.Errorf("start tailscaled: %w",er)};startedDaemon=true;ready:=false;lastStatusError:="not attempted";deadline:=time.NewTimer(30*time.Second);tick:=time.NewTicker(250*time.Millisecond);for !ready{select{case <-ctx.Done():tick.Stop();deadline.Stop();return "",nil,ctx.Err();case <-deadline.C:tick.Stop();return "",nil,fmt.Errorf("tailscaled did not become ready within 30 seconds; last tailscale status error: %s",lastStatusError);case <-tick.C:var statusOutput []byte;statusOutput,er=command("status").CombinedOutput();if er==nil||strings.Contains(strings.ToLower(string(statusOutput)),"logged out"){ready=true}else{lastStatusError=strings.TrimSpace(string(statusOutput));if lastStatusError==""{lastStatusError=er.Error()}}}};tick.Stop();deadline.Stop()}}
- statusJSON:=func()(string,error){out,er:=command("status","--json").CombinedOutput();var status struct{Self struct{DNSName string `json:"DNSName"`} `json:"Self"`};if decodeErr:=json.Unmarshal(out,&status);decodeErr!=nil{if er!=nil{return "",fmt.Errorf("tailscale status --json failed: %s: %w",strings.TrimSpace(string(out)),er)};return "",decodeErr};return strings.TrimSuffix(status.Self.DNSName,"."),nil}
- host,er:=statusJSON();if er!=nil{return "",nil,er};wasConnected:=host!="";if host==""{key,ke:=tailscaleAuthKey(ctx);if ke!=nil{return "",nil,ke};args:=[]string{"up","--auth-key="+key,"--hostname="+c.TSHostname,"--accept-dns=false"};if os.Getenv("TS_TRUST_CREDS")!=""{tags:=configuredTSTags(c.TSTag);if len(tags)==0{return "",nil,fmt.Errorf("no Tailscale tag configured; use --ts-tag tag:<name>")};args=append(args,"--advertise-tags="+strings.Join(tags,","))};upCtx,cancelUp:=context.WithTimeout(ctx,60*time.Second);upArgs:=args;if socket!=""{upArgs=append([]string{"--socket="+socket},upArgs...)};up:=exec.CommandContext(upCtx,bin,upArgs...);up.Env=scrub(os.Environ());upOut,upErr:=up.CombinedOutput();cancelUp();if upErr!=nil{return "",nil,fmt.Errorf("tailscale up failed: %s: %w",strings.TrimSpace(string(upOut)),upErr)};host,er=statusJSON();if er!=nil{return "",nil,er}}
- if wasConnected&&strings.TrimSpace(os.Getenv("TS_TRUST_CREDS"))!=""{tags:=configuredTSTags(c.TSTag);if er=command("set","--advertise-tags="+strings.Join(tags,",")).Run();er!=nil{return "",nil,fmt.Errorf("update existing Tailscale node tags: %w",er)}}
- if host==""{return "",nil,fmt.Errorf("Tailscale status did not include Self.DNSName")};if c.TSMode!="up"{help,helpErr:=command(c.TSMode,"--help").CombinedOutput();if helpErr!=nil&&!strings.Contains(string(help),"--bg"){return "",nil,fmt.Errorf("installed Tailscale %s command does not expose --bg; check `tailscale %s --help`",c.TSMode,c.TSMode)};if !strings.Contains(string(help),"--bg"){return "",nil,fmt.Errorf("tailscale %s --help does not advertise --bg; refusing to guess CLI flags",c.TSMode)};serveCtx,cancelServe:=context.WithTimeout(ctx,20*time.Second);serveArgs:=[]string{c.TSMode,"--bg",fmt.Sprint(port)};if socket!=""{serveArgs=append([]string{"--socket="+socket},serveArgs...)};serveCmd:=exec.CommandContext(serveCtx,bin,serveArgs...);serveCmd.Env=scrub(os.Environ());serveOut,serveErr:=serveCmd.CombinedOutput();cancelServe();if serveErr!=nil{return "",nil,fmt.Errorf("tailscale %s failed; verify Funnel/Serve and HTTPS policy: %s: %w",c.TSMode,strings.TrimSpace(string(serveOut)),serveErr)}}
- public="https://"+host;if c.TSMode=="funnel"{if er=waitReady(ctx,public);er!=nil{_=stopCommand("funnel","reset").Run();return "",nil,er}};stop=func()error{var e error;if c.TSMode=="funnel"{e=stopCommand("funnel","reset").Run()}else if c.TSMode=="serve"{e=stopCommand("serve","reset").Run()};if startedDaemon{_=stopCommand("logout").Run();cleanup()};return e};return public,stop,nil
+type TailscaleInfo struct {
+	PublicURL   string
+	TailscaleIP string
+	KernelTUN   bool
+	Socket      string
+}
+
+func (t Tailscale) Start(ctx context.Context, c Config, addr string) (string, func() error, error) {
+	info, stop, err := t.StartWithInfo(ctx, c, addr)
+	if err != nil {
+		return "", nil, err
+	}
+	return info.PublicURL, stop, nil
+}
+
+func (Tailscale) StartWithInfo(ctx context.Context, c Config, addr string) (info TailscaleInfo, stop func() error, retErr error) {
+	if strings.TrimSpace(os.Getenv("TS_TRUST_CREDS")) != "" {
+		tags := configuredTSTags(c.TSTag)
+		if e := ensureTailscalePolicyTags(ctx, tags); e != nil {
+			return TailscaleInfo{}, nil, fmt.Errorf("prepare Tailscale policy tags: %w", e)
+		}
+	}
+	bin, e := resolveTailscaleBinary("tailscale", "TAILSCALE_BIN")
+	if e != nil {
+		return TailscaleInfo{}, nil, e
+	}
+	if c.TSHostname == "" {
+		host, _ := os.Hostname()
+		if host == "" {
+			host = "localmcpcoder"
+		}
+		c.TSHostname = "mcp-" + host
+	}
+	if c.TSMode == "" {
+		c.TSMode = "funnel"
+	}
+	if c.TSMode != "funnel" && c.TSMode != "serve" && c.TSMode != "up" {
+		return TailscaleInfo{}, nil, fmt.Errorf("--ts-mode must be funnel, serve, or up")
+	}
+	port := c.Port
+	if port == 0 {
+		port = 8787
+	}
+	socket := ""
+	var daemon *exec.Cmd
+	tempDir := ""
+	startedDaemon := false
+	useSudo := false
+	useKernelTUN := runtime.GOOS == "windows"
+
+	cleanup := func() {
+		if daemon != nil && daemon.Process != nil {
+			if useSudo {
+				_ = exec.Command("sudo", "-n", "kill", "-TERM", fmt.Sprint(daemon.Process.Pid)).Run()
+			} else {
+				_ = daemon.Process.Kill()
+			}
+			_ = daemon.Wait()
+		}
+		if tempDir != "" {
+			if rmErr := os.RemoveAll(tempDir); rmErr != nil && useSudo {
+				_ = exec.Command("sudo", "-n", "rm", "-rf", tempDir).Run()
+			}
+		}
+	}
+	defer func() {
+		if retErr != nil {
+			cleanup()
+		}
+	}()
+
+	buildCmd := func(cctx context.Context, args ...string) *exec.Cmd {
+		if socket != "" {
+			args = append([]string{"--socket=" + socket}, args...)
+		}
+		var cmd *exec.Cmd
+		if useSudo {
+			sudoArgs := append([]string{"-n", bin}, args...)
+			if cctx != nil {
+				cmd = exec.CommandContext(cctx, "sudo", sudoArgs...)
+			} else {
+				cmd = exec.Command("sudo", sudoArgs...)
+			}
+		} else {
+			if cctx != nil {
+				cmd = exec.CommandContext(cctx, bin, args...)
+			} else {
+				cmd = exec.Command(bin, args...)
+			}
+		}
+		cmd.Env = scrub(os.Environ())
+		return cmd
+	}
+	command := func(args ...string) *exec.Cmd { return buildCmd(ctx, args...) }
+	stopCommand := func(args ...string) *exec.Cmd { return buildCmd(nil, args...) }
+
+	if _, e = command("status").Output(); e != nil {
+		if runtime.GOOS == "windows" {
+			_ = exec.CommandContext(ctx, "sc", "start", "Tailscale").Run()
+			ready := false
+			lastStatusError := "not attempted"
+			deadline := time.NewTimer(30 * time.Second)
+			tick := time.NewTicker(500 * time.Millisecond)
+			for !ready {
+				select {
+				case <-ctx.Done():
+					tick.Stop()
+					deadline.Stop()
+					return TailscaleInfo{}, nil, ctx.Err()
+				case <-deadline.C:
+					tick.Stop()
+					return TailscaleInfo{}, nil, fmt.Errorf("Tailscale service did not become ready within 30 seconds; last status error: %s", lastStatusError)
+				case <-tick.C:
+					statusOutput, er := command("status").CombinedOutput()
+					if er == nil || strings.Contains(strings.ToLower(string(statusOutput)), "logged out") {
+						ready = true
+					} else {
+						lastStatusError = strings.TrimSpace(string(statusOutput))
+						if lastStatusError == "" {
+							lastStatusError = er.Error()
+						}
+					}
+				}
+			}
+			tick.Stop()
+			deadline.Stop()
+		} else if runtime.GOOS != "linux" {
+			return TailscaleInfo{}, nil, fmt.Errorf("Tailscale daemon is not running; on non-Linux systems install and start Tailscale first: %w", e)
+		} else {
+			if os.Getenv("TS_AUTHKEY") == "" && os.Getenv("TS_TRUST_CREDS") == "" {
+				return TailscaleInfo{}, nil, fmt.Errorf("Tailscale daemon is not running; set TS_AUTHKEY or TS_TRUST_CREDS")
+			}
+			daemonBin, er := resolveTailscaleBinary("tailscaled", "TAILSCALED_BIN")
+			if er != nil {
+				return TailscaleInfo{}, nil, er
+			}
+			tempDir, er = os.MkdirTemp("", "localmcpcoder-tailscale-")
+			if er != nil {
+				return TailscaleInfo{}, nil, er
+			}
+			socket = filepath.Join(tempDir, "tailscaled.sock")
+			tunMode := "userspace-networking"
+			if _, tunErr := os.Stat("/dev/net/tun"); tunErr == nil {
+				if os.Geteuid() == 0 {
+					tunMode = "tailscale0"
+					useKernelTUN = true
+				} else if sudoBin, sErr := exec.LookPath("sudo"); sErr == nil {
+					chkCtx, chkCancel := context.WithTimeout(ctx, 3*time.Second)
+					if exec.CommandContext(chkCtx, sudoBin, "-n", "true").Run() == nil {
+						tunMode = "tailscale0"
+						useKernelTUN = true
+						useSudo = true
+					}
+					chkCancel()
+				}
+			}
+			daemonArgs := []string{"--tun=" + tunMode, "--state=mem:", "--socket=" + socket}
+			if useSudo {
+				daemon = exec.CommandContext(ctx, "sudo", append([]string{"-n", daemonBin}, daemonArgs...)...)
+			} else {
+				daemon = exec.CommandContext(ctx, daemonBin, daemonArgs...)
+			}
+			daemon.Stdout = os.Stderr
+			daemon.Stderr = os.Stderr
+			daemon.Env = scrub(os.Environ())
+			if er = daemon.Start(); er != nil {
+				return TailscaleInfo{}, nil, fmt.Errorf("start tailscaled (%s): %w", tunMode, er)
+			}
+			startedDaemon = true
+			ready := false
+			lastStatusError := "not attempted"
+			deadline := time.NewTimer(30 * time.Second)
+			tick := time.NewTicker(250 * time.Millisecond)
+			for !ready {
+				select {
+				case <-ctx.Done():
+					tick.Stop()
+					deadline.Stop()
+					return TailscaleInfo{}, nil, ctx.Err()
+				case <-deadline.C:
+					tick.Stop()
+					return TailscaleInfo{}, nil, fmt.Errorf("tailscaled did not become ready within 30 seconds; last tailscale status error: %s", lastStatusError)
+				case <-tick.C:
+					statusOutput, er := command("status").CombinedOutput()
+					if er == nil || strings.Contains(strings.ToLower(string(statusOutput)), "logged out") {
+						ready = true
+					} else {
+						lastStatusError = strings.TrimSpace(string(statusOutput))
+						if lastStatusError == "" {
+							lastStatusError = er.Error()
+						}
+					}
+				}
+			}
+			tick.Stop()
+			deadline.Stop()
+		}
+	} else {
+		// System Tailscale daemon is already running.
+		useKernelTUN = true
+	}
+
+	statusJSON := func() (string, string, error) {
+		out, er := command("status", "--json").CombinedOutput()
+		var status struct {
+			Self struct {
+				DNSName      string   `json:"DNSName"`
+				TailscaleIPs []string `json:"TailscaleIPs"`
+			} `json:"Self"`
+		}
+		if decodeErr := json.Unmarshal(out, &status); decodeErr != nil {
+			if er != nil {
+				return "", "", fmt.Errorf("tailscale status --json failed: %s: %w", strings.TrimSpace(string(out)), er)
+			}
+			return "", "", decodeErr
+		}
+		tsIP := ""
+		for _, raw := range status.Self.TailscaleIPs {
+			ip := net.ParseIP(strings.TrimSpace(raw))
+			if ip == nil {
+				continue
+			}
+			if ip4 := ip.To4(); ip4 != nil {
+				if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+					tsIP = ip4.String()
+					break
+				}
+				if tsIP == "" {
+					tsIP = ip4.String()
+				}
+			}
+		}
+		return strings.TrimSuffix(status.Self.DNSName, "."), tsIP, nil
+	}
+
+	host, tsIP, er := statusJSON()
+	if er != nil {
+		return TailscaleInfo{}, nil, er
+	}
+	wasConnected := host != ""
+	if host == "" {
+		key, ke := tailscaleAuthKey(ctx)
+		if ke != nil {
+			return TailscaleInfo{}, nil, ke
+		}
+		args := []string{"up", "--auth-key=" + key, "--hostname=" + c.TSHostname, "--accept-dns=false"}
+		if os.Getenv("TS_TRUST_CREDS") != "" {
+			tags := configuredTSTags(c.TSTag)
+			if len(tags) == 0 {
+				return TailscaleInfo{}, nil, fmt.Errorf("no Tailscale tag configured; use --ts-tag tag:<name>")
+			}
+			args = append(args, "--advertise-tags="+strings.Join(tags, ","))
+		}
+		upCtx, cancelUp := context.WithTimeout(ctx, 60*time.Second)
+		upOut, upErr := buildCmd(upCtx, args...).CombinedOutput()
+		cancelUp()
+		if upErr != nil {
+			return TailscaleInfo{}, nil, fmt.Errorf("tailscale up failed: %s: %w", strings.TrimSpace(string(upOut)), upErr)
+		}
+		host, tsIP, er = statusJSON()
+		if er != nil {
+			return TailscaleInfo{}, nil, er
+		}
+	}
+	if wasConnected && strings.TrimSpace(os.Getenv("TS_TRUST_CREDS")) != "" {
+		tags := configuredTSTags(c.TSTag)
+		if er = command("set", "--advertise-tags="+strings.Join(tags, ",")).Run(); er != nil {
+			return TailscaleInfo{}, nil, fmt.Errorf("update existing Tailscale node tags: %w", er)
+		}
+	}
+	if host == "" {
+		return TailscaleInfo{}, nil, fmt.Errorf("Tailscale status did not include Self.DNSName")
+	}
+	if c.TSMode != "up" {
+		help, helpErr := command(c.TSMode, "--help").CombinedOutput()
+		if helpErr != nil && !strings.Contains(string(help), "--bg") {
+			return TailscaleInfo{}, nil, fmt.Errorf("installed Tailscale %s command does not expose --bg; check `tailscale %s --help`", c.TSMode, c.TSMode)
+		}
+		if !strings.Contains(string(help), "--bg") {
+			return TailscaleInfo{}, nil, fmt.Errorf("tailscale %s --help does not advertise --bg; refusing to guess CLI flags", c.TSMode)
+		}
+		serveCtx, cancelServe := context.WithTimeout(ctx, 20*time.Second)
+		serveOut, serveErr := buildCmd(serveCtx, c.TSMode, "--bg", fmt.Sprint(port)).CombinedOutput()
+		cancelServe()
+		if serveErr != nil {
+			return TailscaleInfo{}, nil, fmt.Errorf("tailscale %s failed; verify Funnel/Serve and HTTPS policy: %s: %w", c.TSMode, strings.TrimSpace(string(serveOut)), serveErr)
+		}
+	}
+	public := "https://" + host
+	if c.TSMode == "funnel" {
+		if er = waitReady(ctx, public); er != nil {
+			_ = stopCommand("funnel", "reset").Run()
+			return TailscaleInfo{}, nil, er
+		}
+	}
+	stop = func() error {
+		var e error
+		if c.TSMode == "funnel" {
+			e = stopCommand("funnel", "reset").Run()
+		} else if c.TSMode == "serve" {
+			e = stopCommand("serve", "reset").Run()
+		}
+		if startedDaemon {
+			_ = stopCommand("logout").Run()
+			cleanup()
+		}
+		return e
+	}
+	return TailscaleInfo{
+		PublicURL:   public,
+		TailscaleIP: tsIP,
+		KernelTUN:   useKernelTUN,
+		Socket:      socket,
+	}, stop, nil
 }
 func resolveTailscaleBinary(name,override string)(string,error){const version="1.104.7";if runtime.GOOS=="windows"{if p:=os.Getenv(override);p!=""{return Resolve(name,DownloadSpec{EnvOverride:override})};if p,e:=exec.LookPath(name);e==nil{return p,nil};pf:=os.Getenv("ProgramFiles");if pf==""{pf=`C:\Program Files`};std:=filepath.Join(pf,"Tailscale",name+".exe");if executable(std){return std,nil};if name=="tailscale"{msiArch:=runtime.GOARCH;if msiArch=="386"{msiArch="x86"};if msiArch!="amd64"&&msiArch!="arm64"&&msiArch!="x86"{return "",fmt.Errorf("Tailscale Windows MSI does not support %s",runtime.GOARCH)};msiURL:=fmt.Sprintf("https://pkgs.tailscale.com/stable/tailscale-setup-%s-%s.msi",version,msiArch);msiPath,er:=Resolve("tailscale-setup-"+msiArch+".msi",DownloadSpec{URL:msiURL,Version:version});if er!=nil{return "",er};if out,er:=exec.Command("msiexec","/i",msiPath,"/quiet","/norestart").CombinedOutput();er!=nil{return "",fmt.Errorf("install Tailscale MSI: %s: %w",strings.TrimSpace(string(out)),er)};if p,e:=exec.LookPath(name);e==nil{return p,nil};if executable(std){return std,nil}};return "",fmt.Errorf("%s not found; install Tailscale on this platform",name)};if runtime.GOOS!="linux"{if p:=os.Getenv(override);p!=""{return Resolve(name,DownloadSpec{EnvOverride:override})};if p,e:=exec.LookPath(name);e==nil{return p,nil};return "",fmt.Errorf("%s not found; install Tailscale on this platform",name)};arch:=runtime.GOARCH;if arch!="amd64"&&arch!="arm64"{return "",fmt.Errorf("Tailscale static runtime download does not support Linux %s",arch)};url:=fmt.Sprintf("https://pkgs.tailscale.com/stable/tailscale_%s_%s.tgz",version,arch);return Resolve(name,DownloadSpec{URL:url,Version:version,Archive:"tgz",EnvOverride:override})}
 func waitReady(ctx context.Context,url string)error{deadline:=time.NewTimer(60*time.Second);defer deadline.Stop();tick:=time.NewTicker(time.Second);defer tick.Stop();for{reqCtx,cancel:=context.WithTimeout(ctx,2*time.Second);req,_:=http.NewRequestWithContext(reqCtx,"GET",url+"/health",nil);resp,e:=http.DefaultClient.Do(req);cancel();if e==nil{resp.Body.Close();if resp.StatusCode==200{return nil}};select{case <-ctx.Done():return ctx.Err();case <-deadline.C:return fmt.Errorf("public endpoint did not become ready within 60 seconds");case <-tick.C:}}}

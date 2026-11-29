@@ -141,7 +141,13 @@ jobs:
           ROOT="$RUNNER_TEMP/mcp-root"
           mkdir -p "$ROOT"
           OS_TAG="linux"
-          if [ "$RUNNER_OS" = "Windows" ]; then OS_TAG="windows"; fi
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            OS_TAG="windows"
+            if [ "${SYNC_WORKSPACE:-off}" != "off" ]; then
+              WIN_BIN=$(cygpath -w "$RUNNER_TEMP/localmcpcoder-mcp$BINARY_EXT" 2>/dev/null || echo "$RUNNER_TEMP/localmcpcoder-mcp$BINARY_EXT")
+              netsh advfirewall firewall add rule name="LocalMCP Workspace Sync" dir=in action=allow program="$WIN_BIN" enable=yes protocol=TCP >/dev/null 2>&1 || true
+            fi
+          fi
           LOCALMCP_RUNNER_ID="${LOCALMCP_RUNNER_NAME:-gha}-${GITHUB_RUN_ID}"
           META_TAGS="provider:github,os:${OS_TAG},account:${ACCOUNT_ALIAS},run:${GITHUB_RUN_ID},name:${LOCALMCP_RUNNER_NAME:-gha},gen:${GENERATION}"
           COMBINED_TAGS="${META_TAGS},${LOCALMCP_RUNNER_TAGS}"

@@ -27,7 +27,7 @@ exit 0
 echo "$@" > '`+daemonArgs+`'
 for arg in "$@"; do case "$arg" in --socket=*) touch "${arg#--socket=}";; esac; done
 exec sleep 60
-`;if e:=os.WriteFile(daemon,[]byte(daemonScript),0755);e!=nil{t.Fatal(e)};t.Setenv("TAILSCALE_BIN",cli);t.Setenv("TAILSCALED_BIN",daemon);t.Setenv("TS_AUTHKEY","test-auth-key");u,stop,e:=(Tailscale{}).Start(context.Background(),Config{Port:8787,TSMode:"serve",TSHostname:"test-host"},"127.0.0.1:8787");if e!=nil{t.Fatal(e)};if u!="https://ephemeral.tailnet.ts.net"{t.Fatalf("unexpected url %s",u)};if e=stop();e!=nil{t.Fatal(e)};cb,_:=os.ReadFile(calls);if !strings.Contains(string(cb),"up --auth-key=test-auth-key --hostname=test-host")||!strings.Contains(string(cb),"serve --bg 8787")||!strings.Contains(string(cb),"serve reset")||!strings.Contains(string(cb),"logout"){t.Fatalf("missing daemon-backed CLI calls: %s",cb)};db,_:=os.ReadFile(daemonArgs);for _,arg:=range []string{"--tun=userspace-networking","--state=mem:","--socket="}{if !strings.Contains(string(db),arg){t.Fatalf("missing %s in daemon args: %s",arg,db)}}}
+`;if e:=os.WriteFile(daemon,[]byte(daemonScript),0755);e!=nil{t.Fatal(e)};t.Setenv("TAILSCALE_BIN",cli);t.Setenv("TAILSCALED_BIN",daemon);t.Setenv("TS_AUTHKEY","test-auth-key");u,stop,e:=(Tailscale{}).Start(context.Background(),Config{Port:8787,TSMode:"serve",TSHostname:"test-host"},"127.0.0.1:8787");if e!=nil{t.Fatal(e)};if u!="https://ephemeral.tailnet.ts.net"{t.Fatalf("unexpected url %s",u)};if e=stop();e!=nil{t.Fatal(e)};cb,_:=os.ReadFile(calls);if !strings.Contains(string(cb),"up --auth-key=test-auth-key --hostname=test-host")||!strings.Contains(string(cb),"serve --bg 8787")||!strings.Contains(string(cb),"serve reset")||!strings.Contains(string(cb),"logout"){t.Fatalf("missing daemon-backed CLI calls: %s",cb)};db,_:=os.ReadFile(daemonArgs);if !strings.Contains(string(db),"--tun=tailscale0")&&!strings.Contains(string(db),"--tun=userspace-networking"){t.Fatalf("missing --tun=tailscale0 or --tun=userspace-networking in daemon args: %s",db)};for _,arg:=range []string{"--state=mem:","--socket="}{if !strings.Contains(string(db),arg){t.Fatalf("missing %s in daemon args: %s",arg,db)}}}
 
 func TestTailscaleUpModeSkipsServe(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -66,5 +66,35 @@ fi
 	}
 	if strings.Contains(calls, "serve") || strings.Contains(calls, "funnel") {
 		t.Fatalf("did not expect serve or funnel in up mode, got: %s", calls)
+	}
+}
+
+func TestTailscaleStartWithInfoExtractsIPv4(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX shell fake executable")
+	}
+	d := t.TempDir()
+	script := filepath.Join(d, "tailscale")
+	body := `#!/bin/sh
+if [ "$1" = status ] && [ "$2" = --json ]; then
+  echo '{"Self":{"DNSName":"sync-node.tailnet.ts.net.","TailscaleIPs":["fd7a:115c:a1e0::1","100.88.12.34"]}}'
+  exit 0
+fi
+exit 0
+`
+	if err := os.WriteFile(script, []byte(body), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TAILSCALE_BIN", script)
+	info, stop, err := (Tailscale{}).StartWithInfo(context.Background(), Config{Port: 8787, TSMode: "up"}, "127.0.0.1:8787")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	if info.PublicURL != "https://sync-node.tailnet.ts.net" {
+		t.Fatalf("PublicURL = %q, want https://sync-node.tailnet.ts.net", info.PublicURL)
+	}
+	if info.TailscaleIP != "100.88.12.34" {
+		t.Fatalf("TailscaleIP = %q, want 100.88.12.34", info.TailscaleIP)
 	}
 }

@@ -34,6 +34,23 @@ export default {
     const url = new URL(request.url);
     if (request.method === "OPTIONS") return withCors(new Response(null, { status: 204 }));
     if (url.pathname === "/health") return withCors(Response.json({ status: "ok", service: "localmcp-hub", time: new Date().toISOString() }));
+    if (url.pathname === "/internal/handover/source") {
+      if (!authorized(request, env.MCP_TOKEN) && !authorized(request, env.ADMIN_TOKEN)) {
+        return new Response("unauthorized", { status: 401 });
+      }
+      if (request.method !== "GET") return new Response("method not allowed", { status: 405 });
+      const predecessorId = (url.searchParams.get("predecessor_id") ?? "").trim();
+      if (!/^[a-zA-Z0-9._:-]{1,128}$/.test(predecessorId)) {
+        return Response.json({ error: "invalid predecessor_id" }, { status: 400 });
+      }
+      const stub = env.REGISTRY_DO.get(env.REGISTRY_DO.idFromName("global"));
+      const response = await stub.fetch("https://registry/internal", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "getHandoverSource", predecessor_id: predecessorId })
+      });
+      return new Response(response.body, { status: response.status, headers: { "Content-Type": "application/json" } });
+    }
     if (url.pathname === "/internal/runner-ws") {
       if (!authorized(request, env.MCP_TOKEN)) return new Response("unauthorized", { status: 401 });
       if (request.method !== "GET" || request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return new Response("websocket upgrade required", { status: 426 });

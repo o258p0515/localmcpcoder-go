@@ -11,7 +11,7 @@ export interface Env {
   REGISTRY_DO: DurableObjectNamespace;
   RUNNER_DO: DurableObjectNamespace;
 }
-export type HandoverState = "none" | "requested" | "spawning" | "cutover_done" | "failed" | "skipped_idle";
+export type HandoverState = "none" | "requested" | "spawning" | "syncing" | "cutover_done" | "failed" | "skipped_idle";
 export interface RunnerInfo {
   runner_id: string;
   os: string;
@@ -30,6 +30,10 @@ export interface RunnerInfo {
   duration_seconds?: number;
   handover_after?: number;
   idle_timeout?: number;
+  tailscale_ip?: string | null;
+  sync_port?: number | null;
+  sync_workspace?: string;
+  workspace_sync?: string | null;
 }
 export interface RpcEnvelope {
   jsonrpc: "2.0";

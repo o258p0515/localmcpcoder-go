@@ -264,7 +264,7 @@ export class RegistryDO {
     if (runner.status !== "online") {
       return { accepted: false, reason: "runner_not_online", runner_id: runnerId, status: runner.status };
     }
-    if (runner.handover_state === "spawning" || runner.handover_state === "cutover_done") {
+    if (runner.handover_state === "spawning" || runner.handover_state === "syncing" || runner.handover_state === "cutover_done") {
       return { accepted: false, reason: "already_in_progress", runner_id: runnerId, handover_state: runner.handover_state, successor_id: runner.successor_id ?? null };
     }
 

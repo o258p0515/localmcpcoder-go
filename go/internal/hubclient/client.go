@@ -78,11 +78,7 @@ func New(cfg Config) (*Client, error) {
 	if cfg.Port == 0 {
 		cfg.Port = 8787
 	}
-	if cfg.RunnerID == "" {
-		cfg.RunnerID = defaultRunnerID()
-	} else {
-		cfg.RunnerID = sanitizeRunnerID(cfg.RunnerID)
-	}
+	cfg.RunnerID = ResolveRunnerID(cfg.RunnerID)
 	if cfg.Repo == "" {
 		cfg.Repo = os.Getenv("GITHUB_REPOSITORY")
 	}
@@ -516,6 +512,14 @@ func splitTags(value string) []string {
 		}
 	}
 	return out
+}
+
+// ResolveRunnerID returns a sanitized non-empty runner ID matching what Hub registers.
+func ResolveRunnerID(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return defaultRunnerID()
+	}
+	return sanitizeRunnerID(raw)
 }
 
 func sanitizeRunnerID(value string) string {

@@ -30,12 +30,19 @@ type PullResult struct {
 	Status     string
 	FilesCount int
 	BytesRead  int64
+	Err        error
 }
 
 func FetchHandoverSource(ctx context.Context, hubURL, mcpToken, predecessorID string) (HandoverSource, error) {
 	u, err := url.Parse(strings.TrimSpace(hubURL))
 	if err != nil {
 		return HandoverSource{}, err
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "wss":
+		u.Scheme = "https"
+	case "ws":
+		u.Scheme = "http"
 	}
 	u.Path = strings.TrimRight(u.Path, "/") + "/internal/handover/source"
 	q := u.Query()
@@ -76,23 +83,33 @@ func PullFromPredecessor(ctx context.Context, hubURLs, mcpToken, predecessorID, 
 	if strings.TrimSpace(predecessorID) == "" {
 		return PullResult{Status: "skipped_no_predecessor"}
 	}
-	firstHub := ""
+	var hubs []string
 	for _, part := range strings.Split(hubURLs, ",") {
 		if t := strings.TrimSpace(part); t != "" {
-			firstHub = t
-			break
+			hubs = append(hubs, t)
 		}
 	}
-	if firstHub == "" {
-		return PullResult{Status: "failed:no_hub_url"}
+	if len(hubs) == 0 {
+		return PullResult{Status: "failed:no_hub_url", Err: errors.New("no hub URL configured")}
 	}
 
 	syncCtx, cancel := context.WithTimeout(ctx, DefaultTimeout)
 	defer cancel()
 
-	src, err := FetchHandoverSource(syncCtx, firstHub, mcpToken, predecessorID)
-	if err != nil {
-		return PullResult{Status: "failed:hub_source"}
+	var src HandoverSource
+	var lastErr error
+	fetched := false
+	for _, hubURL := range hubs {
+		s, fetchErr := FetchHandoverSource(syncCtx, hubURL, mcpToken, predecessorID)
+		if fetchErr == nil {
+			src = s
+			fetched = true
+			break
+		}
+		lastErr = fetchErr
+	}
+	if !fetched {
+		return PullResult{Status: "failed:hub_source", Err: lastErr}
 	}
 	if !src.OK || src.TailscaleIP == "" || src.SyncPort <= 0 {
 		reason := src.Reason
@@ -109,7 +126,7 @@ func PullFromPredecessor(ctx context.Context, hubURLs, mcpToken, predecessorID, 
 	token := DeriveToken(mcpToken, predecessorID)
 	files, bytesRead, err := PullArchive(syncCtx, endpoint, token, destRoot, DefaultMaxBytes)
 	if err != nil {
-		return PullResult{Status: "failed:transfer"}
+		return PullResult{Status: "failed:transfer", Err: err}
 	}
 	return PullResult{Status: "ok", FilesCount: files, BytesRead: bytesRead}
 }
@@ -186,6 +203,11 @@ func extractTarGz(r io.Reader, destRoot string, maxBytes int64) (int, int64, err
 				mode = 0644
 			}
 			f, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+			if err != nil && os.IsPermission(err) {
+				_ = os.Chmod(targetPath, 0644)
+				_ = os.Remove(targetPath)
+				f, err = os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+			}
 			if err != nil {
 				return filesCount, totalBytes, err
 			}

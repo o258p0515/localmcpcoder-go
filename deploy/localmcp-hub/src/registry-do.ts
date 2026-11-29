@@ -147,7 +147,9 @@ export class RegistryDO {
     const handoverAfter = Number.isInteger(Number(input.handover_after)) ? Number(input.handover_after) : 0;
     const idleTimeoutRaw = Number(input.idle_timeout ?? 0);
     const idleTimeout = Number.isFinite(idleTimeoutRaw) && idleTimeoutRaw > 0 ? Math.floor(idleTimeoutRaw) : 0;
-    const tailscaleIp = String(input.tailscale_ip ?? "").trim();
+    const rawTsIp = String(input.tailscale_ip ?? "").trim();
+    const tsOctets = rawTsIp.split(".").map(Number);
+    const tailscaleIp = tsOctets.length === 4 && tsOctets.every((n) => Number.isInteger(n) && n >= 0 && n <= 255) && tsOctets[0] === 100 && tsOctets[1]! >= 64 && tsOctets[1]! <= 127 ? rawTsIp : "";
     const syncPortRaw = Number(input.sync_port ?? 0);
     const syncPort = Number.isInteger(syncPortRaw) && syncPortRaw > 0 && syncPortRaw <= 65535 ? syncPortRaw : 0;
     const syncWorkspaceRaw = String(input.sync_workspace ?? "off").trim().toLowerCase();
@@ -158,7 +160,7 @@ export class RegistryDO {
       : (Number.isFinite(durationSeconds) && durationSeconds > 0 ? now + Math.floor(durationSeconds) * 1000 : null);
 
     this.state.storage.sql.exec(
-      "INSERT INTO runners(runner_id,os,arch,repo,tags_json,status,connected_at,provider,account,expires_at,handover_state,predecessor_id,successor_id,generation,duration_seconds,handover_after,idle_timeout,tailscale_ip,sync_port,sync_workspace,workspace_sync) VALUES(?,?,?,?,?,'online',?,?,?,?,'none',?,'',?,?,?,?,?,?,?,?) ON CONFLICT(runner_id) DO UPDATE SET os=excluded.os,arch=excluded.arch,repo=excluded.repo,tags_json=excluded.tags_json,status='online',connected_at=excluded.connected_at,provider=excluded.provider,account=excluded.account,expires_at=excluded.expires_at,handover_state='none',predecessor_id=excluded.predecessor_id,successor_id='',generation=excluded.generation,duration_seconds=excluded.duration_seconds,handover_after=excluded.handover_after,idle_timeout=excluded.idle_timeout,tailscale_ip=excluded.tailscale_ip,sync_port=excluded.sync_port,sync_workspace=excluded.sync_workspace,workspace_sync=excluded.workspace_sync",
+      "INSERT INTO runners(runner_id,os,arch,repo,tags_json,status,connected_at,provider,account,expires_at,handover_state,predecessor_id,successor_id,generation,duration_seconds,handover_after,idle_timeout,tailscale_ip,sync_port,sync_workspace,workspace_sync) VALUES(?,?,?,?,?,'online',?,?,?,?,'none',?,'',?,?,?,?,?,?,?,?) ON CONFLICT(runner_id) DO UPDATE SET os=excluded.os,arch=excluded.arch,repo=excluded.repo,tags_json=excluded.tags_json,status='online',connected_at=excluded.connected_at,provider=excluded.provider,account=excluded.account,expires_at=excluded.expires_at,handover_state=CASE WHEN runners.handover_state IN ('spawning','syncing') THEN runners.handover_state ELSE 'none' END,predecessor_id=excluded.predecessor_id,successor_id=CASE WHEN runners.handover_state IN ('spawning','syncing') THEN runners.successor_id ELSE '' END,generation=excluded.generation,duration_seconds=excluded.duration_seconds,handover_after=excluded.handover_after,idle_timeout=excluded.idle_timeout,tailscale_ip=excluded.tailscale_ip,sync_port=excluded.sync_port,sync_workspace=excluded.sync_workspace,workspace_sync=excluded.workspace_sync",
       input.runner_id,
       input.os,
       input.arch,
@@ -203,7 +205,7 @@ export class RegistryDO {
     if (!runner.tailscale_ip || !runner.sync_port) {
       return { ok: false, predecessor_id: id, reason: "no_tailscale_sync_endpoint" };
     }
-    if (runner.handover_state === "spawning" || runner.handover_state === "none" || runner.handover_state === "requested") {
+    if (runner.handover_state === "spawning" || runner.handover_state === "requested") {
       this.state.storage.sql.exec("UPDATE runners SET handover_state='syncing' WHERE runner_id=?", id);
     }
     return {

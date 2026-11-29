@@ -74,14 +74,29 @@ func (Tailscale) StartWithInfo(ctx context.Context, c Config, addr string) (info
 	useSudo := false
 	useKernelTUN := runtime.GOOS == "windows"
 
+	var daemonDone chan error
 	cleanup := func() {
 		if daemon != nil && daemon.Process != nil {
 			if useSudo {
 				_ = exec.Command("sudo", "-n", "kill", "-TERM", fmt.Sprint(daemon.Process.Pid)).Run()
 			} else {
-				_ = daemon.Process.Kill()
+				_ = daemon.Process.Signal(os.Interrupt)
 			}
-			_ = daemon.Wait()
+			if daemonDone != nil {
+				select {
+				case <-daemonDone:
+				case <-time.After(3 * time.Second):
+					if useSudo {
+						_ = exec.Command("sudo", "-n", "kill", "-KILL", fmt.Sprint(daemon.Process.Pid)).Run()
+					} else {
+						_ = daemon.Process.Kill()
+					}
+					select {
+					case <-daemonDone:
+					case <-time.After(2 * time.Second):
+					}
+				}
+			}
 		}
 		if tempDir != "" {
 			if rmErr := os.RemoveAll(tempDir); rmErr != nil && useSudo {
@@ -118,9 +133,12 @@ func (Tailscale) StartWithInfo(ctx context.Context, c Config, addr string) (info
 		return cmd
 	}
 	command := func(args ...string) *exec.Cmd { return buildCmd(ctx, args...) }
-	stopCommand := func(args ...string) *exec.Cmd { return buildCmd(nil, args...) }
+	stopCommand := func(args ...string) (*exec.Cmd, context.CancelFunc) {
+		sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
+		return buildCmd(sctx, args...), scancel
+	}
 
-	if _, e = command("status").Output(); e != nil {
+	if statusOut, e := command("status").CombinedOutput(); e != nil && !strings.Contains(strings.ToLower(string(statusOut)), "logged out") {
 		if runtime.GOOS == "windows" {
 			_ = exec.CommandContext(ctx, "sc", "start", "Tailscale").Run()
 			ready := false
@@ -180,46 +198,72 @@ func (Tailscale) StartWithInfo(ctx context.Context, c Config, addr string) (info
 					chkCancel()
 				}
 			}
-			daemonArgs := []string{"--tun=" + tunMode, "--state=mem:", "--socket=" + socket}
-			if useSudo {
-				daemon = exec.CommandContext(ctx, "sudo", append([]string{"-n", daemonBin}, daemonArgs...)...)
-			} else {
-				daemon = exec.CommandContext(ctx, daemonBin, daemonArgs...)
-			}
-			daemon.Stdout = os.Stderr
-			daemon.Stderr = os.Stderr
-			daemon.Env = scrub(os.Environ())
-			if er = daemon.Start(); er != nil {
-				return TailscaleInfo{}, nil, fmt.Errorf("start tailscaled (%s): %w", tunMode, er)
-			}
-			startedDaemon = true
-			ready := false
-			lastStatusError := "not attempted"
-			deadline := time.NewTimer(30 * time.Second)
-			tick := time.NewTicker(250 * time.Millisecond)
-			for !ready {
-				select {
-				case <-ctx.Done():
-					tick.Stop()
-					deadline.Stop()
-					return TailscaleInfo{}, nil, ctx.Err()
-				case <-deadline.C:
-					tick.Stop()
-					return TailscaleInfo{}, nil, fmt.Errorf("tailscaled did not become ready within 30 seconds; last tailscale status error: %s", lastStatusError)
-				case <-tick.C:
-					statusOutput, er := command("status").CombinedOutput()
-					if er == nil || strings.Contains(strings.ToLower(string(statusOutput)), "logged out") {
-						ready = true
-					} else {
-						lastStatusError = strings.TrimSpace(string(statusOutput))
-						if lastStatusError == "" {
-							lastStatusError = er.Error()
+			startDaemon := func(mode string, sudo bool) (bool, string, error) {
+				daemonArgs := []string{"--tun=" + mode, "--state=mem:", "--socket=" + socket}
+				// Intentionally do NOT bind daemon lifecycle to ctx so graceful shutdown
+				// can finish active workspace sync transfers before stopTailscale() logs out.
+				if sudo {
+					daemon = exec.Command("sudo", append([]string{"-n", daemonBin}, daemonArgs...)...)
+				} else {
+					daemon = exec.Command(daemonBin, daemonArgs...)
+				}
+				daemon.Stdout = os.Stderr
+				daemon.Stderr = os.Stderr
+				daemon.Env = scrub(os.Environ())
+				if er := daemon.Start(); er != nil {
+					return false, "", fmt.Errorf("start tailscaled (%s): %w", mode, er)
+				}
+				daemonDone = make(chan error, 1)
+				go func(d *exec.Cmd, ch chan error) { ch <- d.Wait() }(daemon, daemonDone)
+				startedDaemon = true
+				ready := false
+				lastStatusError := "not attempted"
+				deadline := time.NewTimer(30 * time.Second)
+				tick := time.NewTicker(250 * time.Millisecond)
+				defer tick.Stop()
+				defer deadline.Stop()
+				for !ready {
+					select {
+					case <-ctx.Done():
+						return false, lastStatusError, ctx.Err()
+					case waitErr := <-daemonDone:
+						daemon = nil
+						startedDaemon = false
+						return false, lastStatusError, fmt.Errorf("tailscaled (%s) exited early: %v", mode, waitErr)
+					case <-deadline.C:
+						return false, lastStatusError, fmt.Errorf("tailscaled did not become ready within 30 seconds; last tailscale status error: %s", lastStatusError)
+					case <-tick.C:
+						statusOutput, er := command("status").CombinedOutput()
+						if er == nil || strings.Contains(strings.ToLower(string(statusOutput)), "logged out") {
+							ready = true
+						} else {
+							lastStatusError = strings.TrimSpace(string(statusOutput))
+							if lastStatusError == "" {
+								lastStatusError = er.Error()
+							}
 						}
 					}
 				}
+				return true, "", nil
 			}
-			tick.Stop()
-			deadline.Stop()
+			if _, _, startErr := startDaemon(tunMode, useSudo); startErr != nil {
+				if tunMode == "tailscale0" && ctx.Err() == nil {
+					fmt.Fprintf(os.Stderr, "[tailscale] kernel TUN startup failed (%v); falling back to userspace-networking\n", startErr)
+					cleanup()
+					useKernelTUN = false
+					useSudo = false
+					tempDir, er = os.MkdirTemp("", "localmcpcoder-tailscale-")
+					if er != nil {
+						return TailscaleInfo{}, nil, er
+					}
+					socket = filepath.Join(tempDir, "tailscaled.sock")
+					if _, _, fbErr := startDaemon("userspace-networking", false); fbErr != nil {
+						return TailscaleInfo{}, nil, fbErr
+					}
+				} else {
+					return TailscaleInfo{}, nil, startErr
+				}
+			}
 		}
 	} else {
 		// System Tailscale daemon is already running.
@@ -227,7 +271,7 @@ func (Tailscale) StartWithInfo(ctx context.Context, c Config, addr string) (info
 	}
 
 	statusJSON := func() (string, string, error) {
-		out, er := command("status", "--json").CombinedOutput()
+		out, er := command("status", "--json").Output()
 		var status struct {
 			Self struct {
 				DNSName      string   `json:"DNSName"`
@@ -246,14 +290,9 @@ func (Tailscale) StartWithInfo(ctx context.Context, c Config, addr string) (info
 			if ip == nil {
 				continue
 			}
-			if ip4 := ip.To4(); ip4 != nil {
-				if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
-					tsIP = ip4.String()
-					break
-				}
-				if tsIP == "" {
-					tsIP = ip4.String()
-				}
+			if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+				tsIP = ip4.String()
+				break
 			}
 		}
 		return strings.TrimSuffix(status.Self.DNSName, "."), tsIP, nil
@@ -315,19 +354,19 @@ func (Tailscale) StartWithInfo(ctx context.Context, c Config, addr string) (info
 	public := "https://" + host
 	if c.TSMode == "funnel" {
 		if er = waitReady(ctx, public); er != nil {
-			_ = stopCommand("funnel", "reset").Run()
+			cmd, cancel := stopCommand("funnel", "reset"); _ = cmd.Run(); cancel()
 			return TailscaleInfo{}, nil, er
 		}
 	}
 	stop = func() error {
 		var e error
 		if c.TSMode == "funnel" {
-			e = stopCommand("funnel", "reset").Run()
+			cmd, cancel := stopCommand("funnel", "reset"); e = cmd.Run(); cancel()
 		} else if c.TSMode == "serve" {
-			e = stopCommand("serve", "reset").Run()
+			cmd, cancel := stopCommand("serve", "reset"); e = cmd.Run(); cancel()
 		}
 		if startedDaemon {
-			_ = stopCommand("logout").Run()
+			cmd, cancel := stopCommand("logout"); _ = cmd.Run(); cancel()
 			cleanup()
 		}
 		return e

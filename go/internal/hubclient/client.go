@@ -33,6 +33,10 @@ type Config struct {
 	IdleTimeout     int
 	PredecessorID   string
 	Generation      int
+	TailscaleIP     string
+	SyncPort        int
+	SyncWorkspace   string
+	WorkspaceSync   string
 	OnShutdown      func(reason string)
 	TickInterval    time.Duration
 }
@@ -249,6 +253,7 @@ func (c *Client) runHub(ctx context.Context, raw string) {
 			backoff = nextBackoff(backoff)
 			continue
 		}
+		ws.SetReadLimit(2 * 1024 * 1024)
 		conn := &connection{ws: ws}
 		c.mu.Lock()
 		if c.draining {
@@ -476,6 +481,18 @@ func (c *Client) websocketURL(raw string) (string, error) {
 	}
 	if c.cfg.IdleTimeout > 0 {
 		q.Set("idle_timeout", strconv.Itoa(c.cfg.IdleTimeout))
+	}
+	if c.cfg.TailscaleIP != "" {
+		q.Set("ts_ip", strings.TrimSpace(c.cfg.TailscaleIP))
+	}
+	if c.cfg.SyncPort > 0 {
+		q.Set("sync_port", strconv.Itoa(c.cfg.SyncPort))
+	}
+	if c.cfg.SyncWorkspace != "" && c.cfg.SyncWorkspace != "off" {
+		q.Set("sync_workspace", c.cfg.SyncWorkspace)
+	}
+	if c.cfg.WorkspaceSync != "" {
+		q.Set("workspace_sync", c.cfg.WorkspaceSync)
 	}
 	u.RawQuery = q.Encode()
 	return u.String(), nil

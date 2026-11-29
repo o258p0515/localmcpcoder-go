@@ -37,6 +37,7 @@ type Config struct {
 	IdleTimeout      int
 	PredecessorID    string
 	Generation       int
+	SyncWorkspace    string
 }
 
 func env(k, d string) string {
@@ -76,6 +77,7 @@ func Load() (Config, error) {
 	idleTimeout := flag.Int("idle-timeout", atoi(env("IDLE_TIMEOUT", "0"), 0), "seconds of inactivity with zero active requests before graceful exit")
 	predecessorID := flag.String("predecessor-id", env("LOCALMCP_PREDECESSOR_ID", ""), "runner ID being replaced during make-before-break handover")
 	generation := flag.Int("generation", atoi(env("LOCALMCP_GENERATION", "1"), 1), "runner generation counter")
+	syncWorkspace := flag.String("sync-workspace", env("SYNC_WORKSPACE", "off"), "opt-in handover workspace sync mode: off, source, or full")
 	flag.Parse()
 
 	abs, err := filepath.Abs(*root)
@@ -110,6 +112,7 @@ func Load() (Config, error) {
 		IdleTimeout:      *idleTimeout,
 		PredecessorID:    strings.TrimSpace(*predecessorID),
 		Generation:       *generation,
+		SyncWorkspace:    strings.ToLower(strings.TrimSpace(*syncWorkspace)),
 	}
 	if c.HubURLs != "" {
 		c.Tunnel = "hub"
@@ -125,6 +128,16 @@ func Load() (Config, error) {
 	}
 	if c.IdleTimeout < 0 {
 		return c, errors.New("idle-timeout must be non-negative")
+	}
+	switch c.SyncWorkspace {
+	case "", "off", "false", "0":
+		c.SyncWorkspace = "off"
+	case "source", "true", "1", "auto":
+		c.SyncWorkspace = "source"
+	case "full":
+		c.SyncWorkspace = "full"
+	default:
+		return c, fmt.Errorf("sync-workspace must be off, source, or full (got %q)", c.SyncWorkspace)
 	}
 	if c.Generation < 1 {
 		return c, errors.New("generation must be at least 1")

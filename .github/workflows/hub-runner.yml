@@ -53,6 +53,15 @@ on:
         type: string
         required: false
         default: "0"
+      sync_workspace:
+        description: "Opt-in Tailscale P2P workspace sync on handover (off, source, full)"
+        type: choice
+        required: false
+        default: "off"
+        options:
+          - "off"
+          - "source"
+          - "full"
 permissions:
   contents: read
 concurrency:
@@ -122,6 +131,7 @@ jobs:
           GENERATION: ${{ inputs.generation || '1' }}
           HANDOVER_AFTER: ${{ inputs.handover_after || '0' }}
           IDLE_TIMEOUT: ${{ inputs.idle_timeout || '0' }}
+          SYNC_WORKSPACE: ${{ inputs.sync_workspace || 'off' }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           RUNNER_OS: ${{ runner.os }}
           BINARY_EXT: ${{ (inputs.runner_os == 'windows' || inputs.runner_os == 'windows-latest') && '.exe' || '' }}
@@ -142,6 +152,7 @@ jobs:
             --handover-after "$HANDOVER_AFTER"
             --idle-timeout "$IDLE_TIMEOUT"
             --generation "$GENERATION"
+            --sync-workspace "${SYNC_WORKSPACE:-off}"
           )
           if [ -n "$PREDECESSOR_ID" ]; then
             EXTRA_ARGS+=(--predecessor-id "$PREDECESSOR_ID")

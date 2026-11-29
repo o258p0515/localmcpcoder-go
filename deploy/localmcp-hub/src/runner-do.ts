@@ -76,6 +76,10 @@ export class RunnerDO {
     const idleTimeout = Number(url.searchParams.get("idle_timeout") ?? "0");
     const generation = Number(url.searchParams.get("generation") ?? "1");
     const predecessorId = (url.searchParams.get("predecessor_id") ?? "").trim();
+    const tailscaleIp = (url.searchParams.get("ts_ip") ?? "").trim();
+    const syncPort = Number(url.searchParams.get("sync_port") ?? "0");
+    const syncWorkspace = (url.searchParams.get("sync_workspace") ?? "").trim().toLowerCase();
+    const workspaceSync = (url.searchParams.get("workspace_sync") ?? "").trim();
     const meta = {
       runner_id: runnerId,
       os: url.searchParams.get("os") ?? "unknown",
@@ -87,7 +91,11 @@ export class RunnerDO {
       ...(Number.isInteger(generation) && generation >= 1 ? { generation } : {}),
       ...(Number.isFinite(durationSeconds) && durationSeconds > 0 ? { duration_seconds: Math.floor(durationSeconds) } : {}),
       ...(Number.isInteger(handoverAfter) && handoverAfter !== 0 ? { handover_after: handoverAfter } : {}),
-      ...(Number.isFinite(idleTimeout) && idleTimeout > 0 ? { idle_timeout: Math.floor(idleTimeout) } : {})
+      ...(Number.isFinite(idleTimeout) && idleTimeout > 0 ? { idle_timeout: Math.floor(idleTimeout) } : {}),
+      ...(tailscaleIp ? { tailscale_ip: tailscaleIp } : {}),
+      ...(Number.isInteger(syncPort) && syncPort > 0 && syncPort <= 65535 ? { sync_port: syncPort } : {}),
+      ...(syncWorkspace && syncWorkspace !== "off" ? { sync_workspace: syncWorkspace } : {}),
+      ...(workspaceSync ? { workspace_sync: workspaceSync } : {})
     };
     // A reconnect supersedes every still-open socket for this runner ID. Close
     // the old transport before accepting the new one so dispatch cannot race

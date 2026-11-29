@@ -9,6 +9,7 @@ import (
 	"github.com/o258p0515/localmcpcoder-go/go/internal/hubclient"
 	"github.com/o258p0515/localmcpcoder-go/go/internal/server"
 	"github.com/o258p0515/localmcpcoder-go/go/internal/skills"
+	"github.com/o258p0515/localmcpcoder-go/go/internal/syncserver"
 	"github.com/o258p0515/localmcpcoder-go/go/internal/tools"
 	"github.com/o258p0515/localmcpcoder-go/go/internal/tunnel"
 	"io"
@@ -70,6 +71,33 @@ func main() {
 			stopTailscale = tsStop
 			log.Printf("Tailscale node joined; private endpoint: %s", tsPublic)
 		}
+		var syncSrv *syncserver.Server
+		var tsIP string
+		var syncPort int
+		var workspaceSyncStatus string
+		if cfg.SyncWorkspace != "" && cfg.SyncWorkspace != syncserver.ModeOff {
+			if detectedIP, ipErr := syncserver.DetectTailscaleIPv4(ctx); ipErr == nil {
+				tsIP = detectedIP
+				if cfg.PredecessorID != "" {
+					pullRes := syncserver.PullFromPredecessor(ctx, cfg.HubURLs, cfg.Token, cfg.PredecessorID, cfg.Root, cfg.SyncWorkspace)
+					workspaceSyncStatus = pullRes.Status
+					log.Printf("Handover workspace sync from %s (%s): status=%s files=%d bytes=%d", cfg.PredecessorID, cfg.SyncWorkspace, pullRes.Status, pullRes.FilesCount, pullRes.BytesRead)
+				}
+				srvRunnerID := strings.TrimSpace(cfg.RunnerID)
+				if srvRunnerID != "" {
+					if ss, ssErr := syncserver.Start(tsIP, cfg.Root, cfg.Token, srvRunnerID); ssErr == nil {
+						syncSrv = ss
+						syncPort = ss.Port()
+						log.Printf("Handover workspace sync server listening on %s:%d (mode=%s)", tsIP, syncPort, cfg.SyncWorkspace)
+					} else {
+						log.Printf("Handover workspace sync server failed to start on %s: %v", tsIP, ssErr)
+					}
+				}
+			} else {
+				workspaceSyncStatus = "skipped_no_tailscale"
+				log.Printf("Handover workspace sync requested (%s) but Tailscale IPv4 unavailable: %v", cfg.SyncWorkspace, ipErr)
+			}
+		}
 		hub, e := hubclient.New(hubclient.Config{
 			HubURLs:         cfg.HubURLs,
 			Token:           cfg.Token,
@@ -82,6 +110,10 @@ func main() {
 			IdleTimeout:     cfg.IdleTimeout,
 			PredecessorID:   cfg.PredecessorID,
 			Generation:      cfg.Generation,
+			TailscaleIP:     tsIP,
+			SyncPort:        syncPort,
+			SyncWorkspace:   cfg.SyncWorkspace,
+			WorkspaceSync:   workspaceSyncStatus,
 			OnShutdown: func(reason string) {
 				log.Printf("Hub runner shutdown requested (%s); draining active requests...", reason)
 				stop()
@@ -121,6 +153,11 @@ func main() {
 		select {
 		case <-hubDone:
 		case <-time.After(2 * time.Second):
+		}
+		if syncSrv != nil {
+			syncCloseCtx, syncCloseCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = syncSrv.Close(syncCloseCtx)
+			syncCloseCancel()
 		}
 		if stopTailscale != nil {
 			if te := stopTailscale(); te != nil {

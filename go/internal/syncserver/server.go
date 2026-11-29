@@ -185,17 +185,19 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/gzip")
 	w.Header().Set("X-Workspace-Sync-Mode", mode)
 	w.WriteHeader(http.StatusOK)
-	_ = writeWorkspaceTarGz(r.Context(), w, s.root, mode, s.maxBytes)
+	if err := writeWorkspaceTarGz(r.Context(), w, s.root, mode, s.maxBytes); err != nil {
+		// Abort the HTTP response stream without writing a valid gzip/tar trailer
+		// so the receiver never treats a truncated archive as complete.
+		panic(http.ErrAbortHandler)
+	}
 }
 
 func writeWorkspaceTarGz(ctx context.Context, dst io.Writer, root, mode string, maxBytes int64) error {
 	gz := gzip.NewWriter(dst)
-	defer gz.Close()
 	tw := tar.NewWriter(gz)
-	defer tw.Close()
 
 	var written int64
-	return filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return nil // skip unreadable transient files
 		}
@@ -235,24 +237,35 @@ func writeWorkspaceTarGz(ctx context.Context, dst io.Writer, root, mode string, 
 		if info.IsDir() && !strings.HasSuffix(hdr.Name, "/") {
 			hdr.Name += "/"
 		}
-		if info.Mode().IsRegular() {
-			if maxBytes > 0 && written+info.Size() > maxBytes {
-				return fmt.Errorf("workspace exceeds max sync size (%d bytes)", maxBytes)
-			}
-			written += info.Size()
-		}
-		if err := tw.WriteHeader(hdr); err != nil {
-			return err
-		}
 		if !info.Mode().IsRegular() {
-			return nil
+			return tw.WriteHeader(hdr)
 		}
 		f, err := os.Open(path)
 		if err != nil {
 			return nil
 		}
-		_, copyErr := io.Copy(tw, io.LimitReader(f, info.Size()))
-		_ = f.Close()
+		defer f.Close()
+		fi, err := f.Stat()
+		if err != nil {
+			return nil
+		}
+		size := fi.Size()
+		if maxBytes > 0 && written+size > maxBytes {
+			return fmt.Errorf("workspace exceeds max sync size (%d bytes)", maxBytes)
+		}
+		written += size
+		hdr.Size = size
+		if err := tw.WriteHeader(hdr); err != nil {
+			return err
+		}
+		_, copyErr := io.Copy(tw, io.LimitReader(f, size))
 		return copyErr
 	})
+	if err != nil {
+		return err
+	}
+	if err := tw.Close(); err != nil {
+		return err
+	}
+	return gz.Close()
 }

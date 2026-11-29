@@ -61,37 +61,46 @@ func main() {
 
 	mode := cfg.Tunnel
 	if mode == "hub" || cfg.HubURLs != "" {
+		resolvedRunnerID := hubclient.ResolveRunnerID(cfg.RunnerID)
 		var stopTailscale func() error
+		var tsInfo tunnel.TailscaleInfo
 		if os.Getenv("TS_TRUST_CREDS") != "" || os.Getenv("TS_AUTHKEY") != "" {
-			tsPublic, tsStop, tsErr := (tunnel.Tailscale{}).Start(ctx, tunnel.Config{Port: cfg.Port, TSHostname: cfg.TSHostname, TSMode: "up", TSTag: cfg.TSTag}, addr)
+			info, tsStop, tsErr := (tunnel.Tailscale{}).StartWithInfo(ctx, tunnel.Config{Port: cfg.Port, TSHostname: cfg.TSHostname, TSMode: "up", TSTag: cfg.TSTag}, addr)
 			if tsErr != nil {
 				_ = httpSrv.Close()
 				log.Fatalf("Tailscale setup failed: %v", tsErr)
 			}
+			tsInfo = info
 			stopTailscale = tsStop
-			log.Printf("Tailscale node joined; private endpoint: %s", tsPublic)
+			log.Printf("Tailscale node joined; private endpoint: %s (ip=%s kernel_tun=%t)", info.PublicURL, info.TailscaleIP, info.KernelTUN)
 		}
 		var syncSrv *syncserver.Server
 		var tsIP string
 		var syncPort int
 		var workspaceSyncStatus string
 		if cfg.SyncWorkspace != "" && cfg.SyncWorkspace != syncserver.ModeOff {
-			if detectedIP, ipErr := syncserver.DetectTailscaleIPv4(ctx); ipErr == nil {
+			detectedIP := tsInfo.TailscaleIP
+			var ipErr error
+			if detectedIP == "" {
+				detectedIP, ipErr = syncserver.DetectTailscaleIPv4(ctx)
+			}
+			if detectedIP != "" {
 				tsIP = detectedIP
 				if cfg.PredecessorID != "" {
 					pullRes := syncserver.PullFromPredecessor(ctx, cfg.HubURLs, cfg.Token, cfg.PredecessorID, cfg.Root, cfg.SyncWorkspace)
 					workspaceSyncStatus = pullRes.Status
-					log.Printf("Handover workspace sync from %s (%s): status=%s files=%d bytes=%d", cfg.PredecessorID, cfg.SyncWorkspace, pullRes.Status, pullRes.FilesCount, pullRes.BytesRead)
-				}
-				srvRunnerID := strings.TrimSpace(cfg.RunnerID)
-				if srvRunnerID != "" {
-					if ss, ssErr := syncserver.Start(tsIP, cfg.Root, cfg.Token, srvRunnerID); ssErr == nil {
-						syncSrv = ss
-						syncPort = ss.Port()
-						log.Printf("Handover workspace sync server listening on %s:%d (mode=%s)", tsIP, syncPort, cfg.SyncWorkspace)
+					if pullRes.Err != nil {
+						log.Printf("Handover workspace sync from %s (%s): status=%s err=%v", cfg.PredecessorID, cfg.SyncWorkspace, pullRes.Status, pullRes.Err)
 					} else {
-						log.Printf("Handover workspace sync server failed to start on %s: %v", tsIP, ssErr)
+						log.Printf("Handover workspace sync from %s (%s): status=%s files=%d bytes=%d", cfg.PredecessorID, cfg.SyncWorkspace, pullRes.Status, pullRes.FilesCount, pullRes.BytesRead)
 					}
+				}
+				if ss, ssErr := syncserver.Start(tsIP, cfg.Root, cfg.Token, resolvedRunnerID); ssErr == nil {
+					syncSrv = ss
+					syncPort = ss.Port()
+					log.Printf("Handover workspace sync server listening on %s:%d (mode=%s runner_id=%s)", tsIP, syncPort, cfg.SyncWorkspace, resolvedRunnerID)
+				} else {
+					log.Printf("Handover workspace sync server failed to start on %s: %v", tsIP, ssErr)
 				}
 			} else {
 				workspaceSyncStatus = "skipped_no_tailscale"
@@ -101,7 +110,7 @@ func main() {
 		hub, e := hubclient.New(hubclient.Config{
 			HubURLs:         cfg.HubURLs,
 			Token:           cfg.Token,
-			RunnerID:        cfg.RunnerID,
+			RunnerID:        resolvedRunnerID,
 			RunnerTags:      cfg.RunnerTags,
 			ToolProfile:     cfg.ToolProfile,
 			Port:            cfg.Port,
@@ -155,7 +164,7 @@ func main() {
 		case <-time.After(2 * time.Second):
 		}
 		if syncSrv != nil {
-			syncCloseCtx, syncCloseCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			syncCloseCtx, syncCloseCancel := context.WithTimeout(context.Background(), 30*time.Second)
 			_ = syncSrv.Close(syncCloseCtx)
 			syncCloseCancel()
 		}

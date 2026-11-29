@@ -3,7 +3,7 @@ import type { Env, HandoverState, RunnerInfo } from "./types";
 const PERSISTENT_PROVIDERS = new Set(["instabox", "upstashbox"]);
 const DEFAULT_MAX_GENERATIONS = 0; // 0 = unlimited generations for always-on handover
 const HANDOVER_LEAD_MS = 300_000;
-const VALID_HANDOVER_STATES = new Set<HandoverState>(["none", "requested", "spawning", "cutover_done", "failed", "skipped_idle"]);
+const VALID_HANDOVER_STATES = new Set<HandoverState>(["none", "requested", "spawning", "syncing", "cutover_done", "failed", "skipped_idle"]);
 
 function tagValue(tags: string[], prefix: string): string {
   const match = tags.find((tag) => tag.startsWith(prefix));
@@ -28,7 +28,7 @@ export class RegistryDO {
   constructor(state: DurableObjectState, env: Env) {
     this.state = state;
     this.env = env;
-    this.state.storage.sql.exec("CREATE TABLE IF NOT EXISTS runners (runner_id TEXT PRIMARY KEY, os TEXT NOT NULL, arch TEXT NOT NULL, repo TEXT DEFAULT '', tags_json TEXT DEFAULT '[]', status TEXT NOT NULL DEFAULT 'online', connected_at INTEGER NOT NULL, provider TEXT DEFAULT '', account TEXT DEFAULT '', expires_at INTEGER, handover_state TEXT DEFAULT 'none', predecessor_id TEXT DEFAULT '', successor_id TEXT DEFAULT '', generation INTEGER DEFAULT 1, duration_seconds INTEGER DEFAULT 0, handover_after INTEGER DEFAULT 0, idle_timeout INTEGER DEFAULT 0)");
+    this.state.storage.sql.exec("CREATE TABLE IF NOT EXISTS runners (runner_id TEXT PRIMARY KEY, os TEXT NOT NULL, arch TEXT NOT NULL, repo TEXT DEFAULT '', tags_json TEXT DEFAULT '[]', status TEXT NOT NULL DEFAULT 'online', connected_at INTEGER NOT NULL, provider TEXT DEFAULT '', account TEXT DEFAULT '', expires_at INTEGER, handover_state TEXT DEFAULT 'none', predecessor_id TEXT DEFAULT '', successor_id TEXT DEFAULT '', generation INTEGER DEFAULT 1, duration_seconds INTEGER DEFAULT 0, handover_after INTEGER DEFAULT 0, idle_timeout INTEGER DEFAULT 0, tailscale_ip TEXT DEFAULT '', sync_port INTEGER DEFAULT 0, sync_workspace TEXT DEFAULT 'off', workspace_sync TEXT DEFAULT '')");
     for (const column of [
       "provider TEXT DEFAULT ''",
       "account TEXT DEFAULT ''",
@@ -39,7 +39,11 @@ export class RegistryDO {
       "generation INTEGER DEFAULT 1",
       "duration_seconds INTEGER DEFAULT 0",
       "handover_after INTEGER DEFAULT 0",
-      "idle_timeout INTEGER DEFAULT 0"
+      "idle_timeout INTEGER DEFAULT 0",
+      "tailscale_ip TEXT DEFAULT ''",
+      "sync_port INTEGER DEFAULT 0",
+      "sync_workspace TEXT DEFAULT 'off'",
+      "workspace_sync TEXT DEFAULT ''"
     ]) {
       try {
         this.state.storage.sql.exec(`ALTER TABLE runners ADD COLUMN ${column}`);
@@ -64,6 +68,7 @@ export class RegistryDO {
         case "setStatus": result = this.setStatus(String(body.runner_id ?? ""), String(body.status ?? "")); break;
         case "requestHandover": result = await this.requestHandover(body as any); break;
         case "completeHandover": result = await this.completeHandover(String(body.predecessor_id ?? ""), String(body.successor_id ?? "")); break;
+        case "getHandoverSource": result = this.getHandoverSource(String(body.predecessor_id ?? "")); break;
         case "listRunners": result = this.listRunners(); break;
         case "resolveContext": result = this.resolveContext(String(body.session_key ?? "")); break;
         case "getRunner": result = this.getRunner(String(body.runner_id ?? "")); break;
@@ -125,6 +130,10 @@ export class RegistryDO {
     generation?: number;
     handover_after?: number;
     idle_timeout?: number;
+    tailscale_ip?: string;
+    sync_port?: number;
+    sync_workspace?: string;
+    workspace_sync?: string;
   }): Promise<RunnerInfo & { cutover?: { predecessor_id: string; migrated_sessions: number } }> {
     if (!input.runner_id || !input.os || !input.arch) throw new Error("runner_id, os and arch are required");
     const tags = Array.isArray(input.tags) ? input.tags.filter(Boolean) : [];
@@ -138,12 +147,18 @@ export class RegistryDO {
     const handoverAfter = Number.isInteger(Number(input.handover_after)) ? Number(input.handover_after) : 0;
     const idleTimeoutRaw = Number(input.idle_timeout ?? 0);
     const idleTimeout = Number.isFinite(idleTimeoutRaw) && idleTimeoutRaw > 0 ? Math.floor(idleTimeoutRaw) : 0;
+    const tailscaleIp = String(input.tailscale_ip ?? "").trim();
+    const syncPortRaw = Number(input.sync_port ?? 0);
+    const syncPort = Number.isInteger(syncPortRaw) && syncPortRaw > 0 && syncPortRaw <= 65535 ? syncPortRaw : 0;
+    const syncWorkspaceRaw = String(input.sync_workspace ?? "off").trim().toLowerCase();
+    const syncWorkspace = syncWorkspaceRaw === "source" || syncWorkspaceRaw === "full" ? syncWorkspaceRaw : "off";
+    const workspaceSync = String(input.workspace_sync ?? "").trim();
     const expiresAt = typeof input.expires_at === "number" && Number.isFinite(input.expires_at) && input.expires_at > 0
       ? Math.floor(input.expires_at)
       : (Number.isFinite(durationSeconds) && durationSeconds > 0 ? now + Math.floor(durationSeconds) * 1000 : null);
 
     this.state.storage.sql.exec(
-      "INSERT INTO runners(runner_id,os,arch,repo,tags_json,status,connected_at,provider,account,expires_at,handover_state,predecessor_id,successor_id,generation,duration_seconds,handover_after,idle_timeout) VALUES(?,?,?,?,?,'online',?,?,?,?,'none',?,'',?,?,?,?) ON CONFLICT(runner_id) DO UPDATE SET os=excluded.os,arch=excluded.arch,repo=excluded.repo,tags_json=excluded.tags_json,status='online',connected_at=excluded.connected_at,provider=excluded.provider,account=excluded.account,expires_at=excluded.expires_at,handover_state='none',predecessor_id=excluded.predecessor_id,successor_id='',generation=excluded.generation,duration_seconds=excluded.duration_seconds,handover_after=excluded.handover_after,idle_timeout=excluded.idle_timeout",
+      "INSERT INTO runners(runner_id,os,arch,repo,tags_json,status,connected_at,provider,account,expires_at,handover_state,predecessor_id,successor_id,generation,duration_seconds,handover_after,idle_timeout,tailscale_ip,sync_port,sync_workspace,workspace_sync) VALUES(?,?,?,?,?,'online',?,?,?,?,'none',?,'',?,?,?,?,?,?,?,?) ON CONFLICT(runner_id) DO UPDATE SET os=excluded.os,arch=excluded.arch,repo=excluded.repo,tags_json=excluded.tags_json,status='online',connected_at=excluded.connected_at,provider=excluded.provider,account=excluded.account,expires_at=excluded.expires_at,handover_state='none',predecessor_id=excluded.predecessor_id,successor_id='',generation=excluded.generation,duration_seconds=excluded.duration_seconds,handover_after=excluded.handover_after,idle_timeout=excluded.idle_timeout,tailscale_ip=excluded.tailscale_ip,sync_port=excluded.sync_port,sync_workspace=excluded.sync_workspace,workspace_sync=excluded.workspace_sync",
       input.runner_id,
       input.os,
       input.arch,
@@ -157,7 +172,11 @@ export class RegistryDO {
       generation,
       durationSeconds,
       handoverAfter,
-      idleTimeout
+      idleTimeout,
+      tailscaleIp,
+      syncPort,
+      syncWorkspace,
+      workspaceSync
     );
 
     let cutover: { predecessor_id: string; migrated_sessions: number } | undefined;
@@ -170,6 +189,30 @@ export class RegistryDO {
     await this.scheduleNextAlarm();
     const runner = this.getRunner(input.runner_id)!;
     return cutover ? { ...runner, cutover } : runner;
+  }
+
+  private getHandoverSource(predecessorId: string): { ok: boolean; predecessor_id: string; tailscale_ip?: string; sync_port?: number; sync_workspace?: string; reason?: string } {
+    const id = predecessorId.trim();
+    if (!id) return { ok: false, predecessor_id: id, reason: "invalid_predecessor" };
+    const runner = this.getRunner(id);
+    if (!runner) return { ok: false, predecessor_id: id, reason: "not_found" };
+    if (runner.status !== "online") return { ok: false, predecessor_id: id, reason: "not_online" };
+    if (!runner.sync_workspace || runner.sync_workspace === "off") {
+      return { ok: false, predecessor_id: id, reason: "sync_disabled" };
+    }
+    if (!runner.tailscale_ip || !runner.sync_port) {
+      return { ok: false, predecessor_id: id, reason: "no_tailscale_sync_endpoint" };
+    }
+    if (runner.handover_state === "spawning" || runner.handover_state === "none" || runner.handover_state === "requested") {
+      this.state.storage.sql.exec("UPDATE runners SET handover_state='syncing' WHERE runner_id=?", id);
+    }
+    return {
+      ok: true,
+      predecessor_id: id,
+      tailscale_ip: runner.tailscale_ip,
+      sync_port: runner.sync_port,
+      sync_workspace: runner.sync_workspace
+    };
   }
 
   private async completeHandover(predecessorId: string, successorId: string): Promise<{ completed: boolean; predecessor_id: string; successor_id: string; migrated_sessions: number }> {
@@ -267,7 +310,8 @@ export class RegistryDO {
       idle_seconds: Number(input.idle_seconds ?? 0),
       ...((runner.duration_seconds ?? 0) > 0 ? { duration_seconds: runner.duration_seconds } : {}),
       ...((runner.handover_after ?? 0) > 0 ? { handover_after: runner.handover_after } : {}),
-      ...((runner.idle_timeout ?? 0) > 0 ? { idle_timeout: runner.idle_timeout } : {})
+      ...((runner.idle_timeout ?? 0) > 0 ? { idle_timeout: runner.idle_timeout } : {}),
+      ...(runner.sync_workspace && runner.sync_workspace !== "off" ? { sync_workspace: runner.sync_workspace } : {})
     };
 
     try {
@@ -504,7 +548,11 @@ export class RegistryDO {
       generation: Number(row.generation ?? 1) || 1,
       duration_seconds: Number(row.duration_seconds ?? 0) || 0,
       handover_after: Number.isInteger(Number(row.handover_after)) ? Number(row.handover_after) : 0,
-      idle_timeout: Number(row.idle_timeout ?? 0) || 0
+      idle_timeout: Number(row.idle_timeout ?? 0) || 0,
+      ...(row.tailscale_ip ? { tailscale_ip: String(row.tailscale_ip) } : {}),
+      ...(Number(row.sync_port ?? 0) > 0 ? { sync_port: Number(row.sync_port) } : {}),
+      ...(row.sync_workspace && String(row.sync_workspace) !== "off" ? { sync_workspace: String(row.sync_workspace) } : {}),
+      ...(row.workspace_sync ? { workspace_sync: String(row.workspace_sync) } : {})
     };
   }
 }

@@ -12,7 +12,7 @@ class RegistrySQL {
       return { rowsWritten: 0, toArray: () => [] };
     }
     if (query.startsWith("INSERT INTO runners")) {
-      const [id, os, arch, repo, tags_json, connected_at, provider, account, expires_at, predecessor_id, generation, duration_seconds, handover_after, idle_timeout] = args;
+      const [id, os, arch, repo, tags_json, connected_at, provider, account, expires_at, predecessor_id, generation, duration_seconds, handover_after, idle_timeout, tailscale_ip, sync_port, sync_workspace, workspace_sync] = args;
       this.runners.set(id, {
         runner_id: id,
         os,
@@ -30,7 +30,11 @@ class RegistrySQL {
         generation: generation ?? 1,
         duration_seconds: duration_seconds ?? 0,
         handover_after: handover_after ?? 0,
-        idle_timeout: idle_timeout ?? 0
+        idle_timeout: idle_timeout ?? 0,
+        tailscale_ip: tailscale_ip ?? "",
+        sync_port: sync_port ?? 0,
+        sync_workspace: sync_workspace ?? "off",
+        workspace_sync: workspace_sync ?? ""
       });
       return { rowsWritten: 1, toArray: () => [] };
     }
@@ -506,5 +510,56 @@ describe("RegistryDO", () => {
       duration_seconds: 3600
     });
     expect(sent.tags).toContain("pair:p1");
+  });
+
+  it("keeps workspace sync disabled by default and exposes handover source only when opted in", async () => {
+    const proxyCalls: Array<{ url: string; init?: RequestInit }> = [];
+    const proxyFetcher = {
+      fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+        proxyCalls.push({ url: String(input), init });
+        return Response.json({ dispatched: true, runner_id: "gha-sync-g2" }, { status: 200 });
+      }
+    } as unknown as Fetcher;
+    const { registry } = makeRegistry({ MCP_PROXY: proxyFetcher });
+
+    // Default runner (sync_workspace omitted -> off)
+    await action(registry, {
+      action: "register",
+      runner_id: "gha-nosync-g1",
+      os: "linux",
+      arch: "amd64",
+      tags: ["provider:github", "account:personal"],
+      duration_seconds: 3600
+    });
+    const noSyncSrc = await (await action(registry, { action: "getHandoverSource", predecessor_id: "gha-nosync-g1" })).json() as any;
+    expect(noSyncSrc.result).toMatchObject({ ok: false, reason: "sync_disabled" });
+
+    // Opt-in runner (sync_workspace='source' + tailscale_ip + sync_port)
+    await action(registry, {
+      action: "register",
+      runner_id: "gha-sync-g1",
+      os: "linux",
+      arch: "amd64",
+      tags: ["provider:github", "account:personal"],
+      duration_seconds: 3600,
+      tailscale_ip: "100.88.1.5",
+      sync_port: 41234,
+      sync_workspace: "source"
+    });
+    const handoverRes = await (await action(registry, { action: "requestHandover", runner_id: "gha-sync-g1", reason: "quota_expiring" })).json() as any;
+    expect(handoverRes.result.accepted).toBe(true);
+    const sent = JSON.parse(String(proxyCalls[0]!.init?.body));
+    expect(sent.sync_workspace).toBe("source");
+
+    const syncSrc = await (await action(registry, { action: "getHandoverSource", predecessor_id: "gha-sync-g1" })).json() as any;
+    expect(syncSrc.result).toEqual({
+      ok: true,
+      predecessor_id: "gha-sync-g1",
+      tailscale_ip: "100.88.1.5",
+      sync_port: 41234,
+      sync_workspace: "source"
+    });
+    const after = await (await action(registry, { action: "getRunner", runner_id: "gha-sync-g1" })).json() as any;
+    expect(after.result.handover_state).toBe("syncing");
   });
 });

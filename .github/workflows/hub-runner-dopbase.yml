@@ -136,6 +136,8 @@ jobs:
           TS_TAGS: ${{ secrets.TS_TAGS }}
           TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
           CF_TUNNEL_TOKEN_DOPBASE_GH: ${{ secrets.CF_TUNNEL_TOKEN_DOPBASE_GH }}
+          DOPBASE_CFG_B64: ${{ secrets.DOPBASE_CFG_B64 }}
+          PEER_SYNC_ORIGIN: "https://dopbase-az.o258p0515.dpdns.org"
           LOCALMCP_RUNNER_NAME: ${{ inputs.runner_name }}
           LOCALMCP_RUNNER_TAGS: ${{ inputs.runner_tags }}
           ACCOUNT_ALIAS: ${{ inputs.account_alias || 'personal' }}
@@ -268,8 +270,41 @@ jobs:
           (
             export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
             DATA_DIR="$ROOT/dopbase-data"
-            while [ ! -f "$DATA_DIR/.ready" ] || [ ! -f "$DATA_DIR/dopbase.db" ] || [ ! -f "$DATA_DIR/master.key" ]; do
+            # Wait up to 20s for Tailscale P2P handover sync (or skip wait if Gen 1 with no predecessor)
+            WAIT_TICKS=65
+            if [ -z "${PREDECESSOR_ID:-}" ] || [ "${PREDECESSOR_ID:-}" = "none" ]; then
+              WAIT_TICKS=1
+            fi
+            for _ in $(seq 1 "$WAIT_TICKS"); do
+              if [ -f "$DATA_DIR/.ready" ] && [ -f "$DATA_DIR/dopbase.db" ] && [ -f "$DATA_DIR/master.key" ]; then
+                break
+              fi
               sleep 0.3
+            done
+
+            # Self-healing Auto-Bootstrap from live peer if P2P sync did not populate DATA_DIR
+            if { [ ! -f "$DATA_DIR/.ready" ] || [ ! -f "$DATA_DIR/dopbase.db" ] || [ ! -f "$DATA_DIR/master.key" ]; } && [ -n "${DOPBASE_CFG_B64:-}" ]; then
+              echo "[dopbase-bootstrap] Pulling latest snapshot from live peer ${PEER_SYNC_ORIGIN}..."
+              mkdir -p "$DATA_DIR"
+              printf '%s' "$DOPBASE_CFG_B64" | base64 -d | tar -xzf - -C "$DATA_DIR"
+              SYNC_SEC=$(cat "$DATA_DIR/sync.secret" 2>/dev/null || true)
+              for attempt in 1 2 3 4 5; do
+                if [ -n "$SYNC_SEC" ] && curl -fsSL --max-time 10 -H "X-Sync-Secret: $SYNC_SEC" "${PEER_SYNC_ORIGIN}/_dopbase_sync/snapshot" -o "$DATA_DIR/dopbase.db.tmp"; then
+                  if python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); ok=c.execute('PRAGMA integrity_check').fetchone()[0]; c.close(); sys.exit(0 if ok=='ok' else 1)" "$DATA_DIR/dopbase.db.tmp"; then
+                    mv "$DATA_DIR/dopbase.db.tmp" "$DATA_DIR/dopbase.db"
+                    chmod 600 "$DATA_DIR/master.key" "$DATA_DIR/dopbase.db" "$DATA_DIR/sync.secret" "$DATA_DIR/config.toml" "$DATA_DIR/server.toml"
+                    touch "$DATA_DIR/.ready"
+                    echo "[dopbase-bootstrap] Auto-bootstrap from peer succeeded on attempt $attempt!"
+                    break
+                  fi
+                fi
+                rm -f "$DATA_DIR/dopbase.db.tmp"
+                sleep 2
+              done
+            fi
+
+            while [ ! -f "$DATA_DIR/.ready" ] || [ ! -f "$DATA_DIR/dopbase.db" ] || [ ! -f "$DATA_DIR/master.key" ]; do
+              sleep 0.5
             done
             if ! pgrep -f "dopbase server start" >/dev/null 2>&1; then
               DOPBASE_DATA_DIR="$DATA_DIR" \

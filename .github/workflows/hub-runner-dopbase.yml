@@ -78,21 +78,43 @@ jobs:
         with:
           go-version: '1.23.x'
           cache-dependency-path: go/go.mod
+      - name: Cache dopbase & cloudflared binaries
+        id: bin-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/bin
+          key: dopbase-bins-v0.2.2-linux-amd64
       - name: Build Go runner
         working-directory: go
         shell: bash
         run: |
           set -euo pipefail
           go build -trimpath -o "$RUNNER_TEMP/localmcpcoder-mcp" ./cmd/mcp
-      - name: Install dopbase and cloudflared binaries
+      - name: Install dopbase and cloudflared binaries (with retry)
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.local/bin"
-          curl -fsSL https://dopbase.com/install.sh | sh
-          curl -fsSL -o "$HOME/.local/bin/cloudflared" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
-          chmod +x "$HOME/.local/bin/cloudflared"
           export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+          if ! command -v dopbase >/dev/null 2>&1; then
+            for i in 1 2 3 4 5; do
+              if curl -fsSL --retry 3 --retry-delay 2 https://dopbase.com/install.sh | sh; then
+                break
+              fi
+              echo "dopbase install attempt $i failed, retrying in 5s..."
+              sleep 5
+            done
+          fi
+          if [ ! -x "$HOME/.local/bin/cloudflared" ]; then
+            for i in 1 2 3 4 5; do
+              if curl -fsSL --retry 3 --retry-delay 2 -o "$HOME/.local/bin/cloudflared" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64; then
+                chmod +x "$HOME/.local/bin/cloudflared"
+                break
+              fi
+              echo "cloudflared download attempt $i failed, retrying in 5s..."
+              sleep 5
+            done
+          fi
           dopbase --version
           cloudflared --version
       - name: Start outbound Hub runner + Dopbase supervisor + sync sidecar

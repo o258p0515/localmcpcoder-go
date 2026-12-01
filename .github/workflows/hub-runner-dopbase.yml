@@ -74,27 +74,38 @@ jobs:
         with:
           ref: ${{ github.ref }}
           persist-credentials: false
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.23.x'
-          cache-dependency-path: go/go.mod
       - name: Cache dopbase & cloudflared binaries
-        id: bin-cache
+        id: tools-cache
         uses: actions/cache@v4
         with:
           path: ~/.local/bin
           key: dopbase-bins-v0.2.2-linux-amd64
-      - name: Build Go runner
+      - name: Cache compiled localmcpcoder-mcp binary
+        id: mcp-bin-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/localmcpcoder-bin
+          key: localmcp-bin-linux-amd64-${{ hashFiles('go/**/*.go', 'go/go.mod', 'go/go.sum') }}
+      - uses: actions/setup-go@v5
+        if: steps.mcp-bin-cache.outputs.cache-hit != 'true'
+        with:
+          go-version: '1.23.x'
+          cache-dependency-path: go/go.mod
+      - name: Build Go runner (on cache miss)
+        if: steps.mcp-bin-cache.outputs.cache-hit != 'true'
         working-directory: go
         shell: bash
         run: |
           set -euo pipefail
-          go build -trimpath -o "$RUNNER_TEMP/localmcpcoder-mcp" ./cmd/mcp
-      - name: Install dopbase and cloudflared binaries (with retry)
+          mkdir -p "$HOME/.cache/localmcpcoder-bin"
+          go build -trimpath -o "$HOME/.cache/localmcpcoder-bin/localmcpcoder-mcp" ./cmd/mcp
+      - name: Stage cached binaries & install missing tools (with retry)
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.local/bin"
+          cp "$HOME/.cache/localmcpcoder-bin/localmcpcoder-mcp" "$RUNNER_TEMP/localmcpcoder-mcp"
+          chmod +x "$RUNNER_TEMP/localmcpcoder-mcp"
           export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
           if ! command -v dopbase >/dev/null 2>&1; then
             for i in 1 2 3 4 5; do
@@ -257,10 +268,9 @@ jobs:
           (
             export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
             DATA_DIR="$ROOT/dopbase-data"
-            while [ ! -f "$DATA_DIR/.ready" ]; do
-              sleep 1
+            while [ ! -f "$DATA_DIR/.ready" ] || [ ! -f "$DATA_DIR/dopbase.db" ] || [ ! -f "$DATA_DIR/master.key" ]; do
+              sleep 0.3
             done
-            sleep 2
             if ! pgrep -f "dopbase server start" >/dev/null 2>&1; then
               DOPBASE_DATA_DIR="$DATA_DIR" \
               DOPBASE_PUBLIC_URL="https://dopbase.o258p0515.dpdns.org" \
@@ -272,11 +282,11 @@ jobs:
                 --public-url "https://dopbase.o258p0515.dpdns.org" \
                 --docs > "$RUNNER_TEMP/dopbase.log" 2>&1 &
             fi
-            for i in $(seq 1 30); do
+            for i in $(seq 1 50); do
               if curl -fsS http://127.0.0.1:8840/api/v1/health >/dev/null 2>&1; then
                 break
               fi
-              sleep 1
+              sleep 0.2
             done
             if ! pgrep -f "dopbase_sync_sidecar.py" >/dev/null 2>&1; then
               DATA_DIR="$DATA_DIR" DOPBASE_LOG="$RUNNER_TEMP/dopbase.log" \

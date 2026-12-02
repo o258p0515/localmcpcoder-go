@@ -270,7 +270,6 @@ jobs:
           (
             export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
             DATA_DIR="$ROOT/dopbase-data"
-            # Wait up to 20s for Tailscale P2P handover sync (or skip wait if Gen 1 with no predecessor)
             WAIT_TICKS=65
             if [ -z "${PREDECESSOR_ID:-}" ] || [ "${PREDECESSOR_ID:-}" = "none" ]; then
               WAIT_TICKS=1
@@ -282,7 +281,6 @@ jobs:
               sleep 0.3
             done
 
-            # Self-healing Auto-Bootstrap from live peer if P2P sync did not populate DATA_DIR
             if { [ ! -f "$DATA_DIR/.ready" ] || [ ! -f "$DATA_DIR/dopbase.db" ] || [ ! -f "$DATA_DIR/master.key" ]; } && [ -n "${DOPBASE_CFG_B64:-}" ]; then
               echo "[dopbase-bootstrap] Pulling latest snapshot from live peer ${PEER_SYNC_ORIGIN}..."
               mkdir -p "$DATA_DIR"
@@ -346,16 +344,36 @@ jobs:
           if [ -n "$PREDECESSOR_ID" ]; then
             EXTRA_ARGS+=(--predecessor-id "$PREDECESSOR_ID")
           fi
-          set +e
-          timeout --signal=TERM --kill-after=40s "${DURATION_SECONDS}s" \
-            "$RUNNER_TEMP/localmcpcoder-mcp" --root "$ROOT" --tunnel hub \
-            --hub-urls "$HUB_URLS" \
-            --runner-id "$LOCALMCP_RUNNER_ID" --runner-tags "$COMBINED_TAGS" \
-            "${EXTRA_ARGS[@]}"
-          STATUS=$?
-          set -e
+
+          TOTAL_DURATION="$DURATION_SECONDS"
+          START_TS=$(date +%s)
+          STATUS=0
+          MAX_ATTEMPTS=10
+          for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+            ELAPSED=$(( $(date +%s) - START_TS ))
+            REMAINING=$(( TOTAL_DURATION - ELAPSED ))
+            if [ "$REMAINING" -le 30 ]; then
+              echo "[runner-retry] Remaining lifetime (${REMAINING}s) too short; exiting cleanly."
+              STATUS=0
+              break
+            fi
+            set +e
+            timeout --signal=TERM --kill-after=40s "${REMAINING}s" \
+              "$RUNNER_TEMP/localmcpcoder-mcp" --root "$ROOT" --tunnel hub \
+              --hub-urls "$HUB_URLS" \
+              --runner-id "$LOCALMCP_RUNNER_ID" --runner-tags "$COMBINED_TAGS" \
+              "${EXTRA_ARGS[@]}"
+            STATUS=$?
+            set -e
+            if [ "$STATUS" -eq 0 ] || [ "$STATUS" -eq 124 ] || [ "$STATUS" -eq 143 ]; then
+              STATUS=0
+              break
+            fi
+            if [ "$attempt" -lt "$MAX_ATTEMPTS" ]; then
+              DELAY=$(( attempt * 2 ))
+              echo "[runner-retry] Attempt ${attempt}/${MAX_ATTEMPTS} exited with code ${STATUS}; retrying in ${DELAY}s..."
+              sleep "$DELAY"
+            fi
+          done
           cleanup
-          if [ "$STATUS" -eq 124 ] || [ "$STATUS" -eq 143 ]; then
-            exit 0
-          fi
           exit "$STATUS"
